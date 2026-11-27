@@ -11,7 +11,9 @@ enum MainMenu {
         let appMenu = NSMenu()
         appMenuItem.submenu = appMenu
 
-        let appName = ProcessInfo.processInfo.processName
+        let appName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? "Warplet Bridge"
         appMenu.addItem(
             withTitle: "About \(appName)",
             action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
