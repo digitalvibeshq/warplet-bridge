@@ -100,11 +100,14 @@ if [[ ! -f "$exported/Contents/embedded.provisionprofile" ]]; then
   echo "error: no embedded.provisionprofile in exported app" >&2
   exit 1
 fi
-if ! codesign -d --entitlements :- "$exported" 2>/dev/null | plutil -extract keychain-access-groups json -o - - | grep -q "\"$access_group\""; then
+# Capture output first: grep -q under pipefail would SIGPIPE codesign and fail the check.
+access_groups="$(codesign -d --entitlements :- "$exported" 2>/dev/null | plutil -extract keychain-access-groups json -o - -)"
+if [[ "$access_groups" != *"\"$access_group\""* ]]; then
   echo "error: exported app is missing keychain-access-groups $access_group" >&2
   exit 1
 fi
-if ! codesign -dvv "$exported" 2>&1 | grep -q "Authority=Developer ID Application"; then
+signature="$(codesign -dvv "$exported" 2>&1)"
+if [[ "$signature" != *"Authority=Developer ID Application"* ]]; then
   echo "error: exported app is not signed with Developer ID Application" >&2
   exit 1
 fi
