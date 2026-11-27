@@ -88,9 +88,29 @@ final class ServersStore {
         await configImporter.discoverAll()
     }
 
-    func importServers(_ parsedServers: [ParsedMCPServer]) {
+    /// Returns an existing configured server that matches `parsed` by command+args or slug.
+    func matchingExistingServer(for parsed: ParsedMCPServer) -> MCPServerConfig? {
+        let normalizedCommand = parsed.command.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let byCommand = servers.first(where: {
+            $0.command.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedCommand
+                && $0.args == parsed.args
+        }) {
+            return byCommand
+        }
+        let slug = MCPServerConfig.makeSlug(from: parsed.slug.isEmpty ? parsed.name : parsed.slug)
+        if !slug.isEmpty, let bySlug = servers.first(where: { $0.slug == slug }) {
+            return bySlug
+        }
+        return nil
+    }
+
+    func importServers(
+        _ parsedServers: [ParsedMCPServer],
+        startImmediately: Bool = false,
+        bridgePort: Int = BridgeURL.defaultPort
+    ) {
         guard !parsedServers.isEmpty else { return }
-        var firstAddedID: UUID?
+        var addedIDs: [UUID] = []
 
         for parsed in parsedServers {
             let slug = uniqueSlug(for: parsed.slug.isEmpty ? parsed.name : parsed.slug)
@@ -105,15 +125,19 @@ final class ServersStore {
                 autoStart: true
             )
             servers.append(config)
-            if firstAddedID == nil {
-                firstAddedID = config.id
-            }
+            addedIDs.append(config.id)
         }
 
-        if let firstAddedID {
+        if let firstAddedID = addedIDs.first {
             selectedServerID = firstAddedID
         }
         persistServers()
+
+        if startImmediately {
+            for id in addedIDs {
+                startServer(id: id, bridgePort: bridgePort)
+            }
+        }
     }
 
     // MARK: - CRUD

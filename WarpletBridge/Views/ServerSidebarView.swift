@@ -31,10 +31,16 @@ struct ServerSidebarView: View {
     }
 
     private var headerBar: some View {
-        HStack {
+        HStack(spacing: 8) {
             Text("MCP Servers")
                 .font(.headline)
             Spacer()
+            Button(action: onImportServers) {
+                Image(systemName: "square.and.arrow.down")
+            }
+            .buttonStyle(.borderless)
+            .help("Import from Claude, Codex, Cursor...")
+
             Button(action: onAddServer) {
                 Image(systemName: "plus")
             }
@@ -60,7 +66,7 @@ struct ServerSidebarView: View {
                 .padding(.horizontal, 16)
             Button("Add Server", action: onAddServer)
                 .controlSize(.small)
-            Button("Import from Claude / Cursor...", action: onImportServers)
+            Button("Import from Claude, Codex, Cursor...", action: onImportServers)
                 .buttonStyle(.link)
                 .controlSize(.small)
             Spacer()

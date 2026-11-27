@@ -240,7 +240,7 @@ struct ServerLogView: View {
             HStack(spacing: 10) {
                 Button("Add MCP Server", action: onAddServer)
                     .buttonStyle(.borderedProminent)
-                Button("Import from Claude / Cursor...", action: onImportServers)
+                Button("Import from Claude, Codex, Cursor...", action: onImportServers)
                     .buttonStyle(.bordered)
             }
         }

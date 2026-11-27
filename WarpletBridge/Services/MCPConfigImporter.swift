@@ -40,8 +40,15 @@ struct MCPConfigImporter: Sendable {
                     let parsed = url.pathExtension == "toml"
                         ? MCPServerInputParser.parseCodexTOMLData(data)
                         : MCPServerInputParser.parseJSONConfigData(data)
+                    let displayPath = (url.path as NSString).abbreviatingWithTildeInPath
                     for server in parsed where seenServers.insert(server.slug + "\0" + server.commandLineDisplay).inserted {
-                        discovered.append(DiscoveredMCPServer(source: source, server: server))
+                        discovered.append(
+                            DiscoveredMCPServer(
+                                source: source,
+                                configPath: displayPath,
+                                server: server
+                            )
+                        )
                     }
                 }
             }

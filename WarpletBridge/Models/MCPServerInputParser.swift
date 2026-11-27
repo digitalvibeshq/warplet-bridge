@@ -37,11 +37,18 @@ struct ParsedMCPServer: Identifiable, Hashable, Sendable {
 struct DiscoveredMCPServer: Identifiable, Hashable, Sendable {
     let id: UUID
     let source: MCPConfigSource
+    let configPath: String
     let server: ParsedMCPServer
 
-    init(id: UUID = UUID(), source: MCPConfigSource, server: ParsedMCPServer) {
+    init(
+        id: UUID = UUID(),
+        source: MCPConfigSource,
+        configPath: String,
+        server: ParsedMCPServer
+    ) {
         self.id = id
         self.source = source
+        self.configPath = configPath
         self.server = server
     }
 }

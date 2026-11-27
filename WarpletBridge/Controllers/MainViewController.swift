@@ -70,11 +70,12 @@ final class MainViewController: NSSplitViewController {
         guard let parentWindow = view.window else { return }
 
         let sheetWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 420),
-            styleMask: [.titled, .closable],
+            contentRect: NSRect(x: 0, y: 0, width: 580, height: 460),
+            styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
+        sheetWindow.minSize = NSSize(width: 500, height: 360)
 
         let importView = ImportServersView(
             onDismiss: { [weak parentWindow, weak sheetWindow] in
@@ -83,6 +84,7 @@ final class MainViewController: NSSplitViewController {
             }
         )
         .environment(serversStore)
+        .environment(bridgeStore)
 
         let hostingController = NSHostingController(rootView: importView)
         hostingController.sizingOptions = .preferredContentSize
