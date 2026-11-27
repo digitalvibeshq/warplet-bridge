@@ -200,6 +200,22 @@ enum MCPTrafficAndSchemaParser {
         return "JSON-RPC error"
     }
 
+    /// Returns `true` if `response` contains a JSON-RPC `-32601` ("Method not found") error,
+    /// indicating the MCP server simply does not implement an optional capability (such as resources or prompts).
+    static func isMethodNotFoundError(in response: [String: Any]) -> Bool {
+        guard let error = response["error"] as? [String: Any] else {
+            return false
+        }
+        if let code = (error["code"] as? NSNumber)?.intValue, code == -32601 {
+            return true
+        }
+        if let message = error["message"] as? String,
+           message.localizedCaseInsensitiveContains("method not found") {
+            return true
+        }
+        return false
+    }
+
     static func parseToolInfo(from raw: [String: Any]) -> MCPToolInfo? {
         guard let name = raw["name"] as? String, !name.isEmpty else { return nil }
         let description = (raw["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)

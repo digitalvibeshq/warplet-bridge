@@ -27,3 +27,21 @@
 - The HTTP server pulls a snapshot from the stores per request. Stores don't observe each other
 - Servers have an immutable `id: UUID` and a separate editable `slug` used for the `/mcp/<slug>` route
 - Add protocols only when a test needs a fake
+
+## Process model
+
+- Each client session (`Mcp-Session-Id`) gets its own stdio process. A separate primary process per server backs the inspector and playground
+- Every child is spawned in its own process group through `StdioProcess`. Teardown signals the group, and every child must be reaped with `waitpid`
+- Process output and exit reach the main actor in FIFO order (`DispatchQueue.main.async`). Never hop with one unstructured `Task` per line
+
+## Long-running constraints
+
+- Anything that accumulates per server or per session needs a cap in count and in bytes: logs, traffic, sessions, SSE buffers, line buffers
+- High-frequency state (logs, traffic, status) lives on the per-server `ServerRuntime`, never in store-level dictionaries, and is batched before it touches observed properties
+- No blocking I/O on the main actor
+
+## Changing behavior
+
+- A refactor keeps protocol behavior: timeouts, pagination, error mapping and status codes. Call out any intentional change
+- Pure logic (parsers, JSON-RPC wire handling, policies) gets tests in `WarpletBridgeTests`
+- Run `mise run build`, `mise run test` and `mise run lint` before finishing

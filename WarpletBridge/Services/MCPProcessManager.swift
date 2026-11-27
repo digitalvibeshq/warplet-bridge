@@ -1,16 +1,5 @@
 import Foundation
 
-/// Errors thrown while bridging HTTP MCP requests to a stdio MCP server process.
-enum MCPBridgeError: Error, Sendable {
-    case serverNotRunning
-    case invalidJSON(String)
-    case missingSessionID
-    case unknownSession
-    case processExited
-    case writeFailed(String)
-    case timeout
-}
-
 /// Result of handling a Streamable HTTP `POST /mcp/<slug>` request.
 enum MCPPostResult: Sendable {
     /// Request contained only JSON-RPC notifications/responses; reply `202 Accepted`.
@@ -27,11 +16,15 @@ enum MCPPostResult: Sendable {
 /// - Each external HTTP client session (`Mcp-Session-Id`) gets its **own isolated** `StdioProcess` +
 ///   `MCPJSONRPCBridge` spawned on `initialize`, guaranteeing zero cross-client notification/sampling leakage
 ///   and independent protocol lifecycles.
-/// - Idle external sessions (with no active SSE stream) are automatically reaped after `sessionIdleTimeout`.
+/// - Session count per server is capped (`maxSessionsPerServer`) with LRU eviction of idle sessions, and
+///   idle sessions (with no active SSE stream) are automatically reaped after `sessionIdleTimeout`.
 @MainActor
 final class MCPProcessManager {
+    static let maxSessionsPerServer = 8
+    private static let requestTimeout: Duration = .seconds(300)
     private static let sessionIdleTimeout: TimeInterval = 30 * 60 // 30 minutes
     private static let reaperInterval: Duration = .seconds(60)
+    private static let maxPaginationPages = 50
 
     private final class SessionWorker {
         let id: String
@@ -75,29 +68,34 @@ final class MCPProcessManager {
         let serverID: UUID
         let config: MCPServerConfig
         let resolvedExecutable: String
+        let validatedWorkingDirectory: String?
         let environment: [String: String]
         let primaryProcess: StdioProcess
         let primaryBridge: MCPJSONRPCBridge
-        let startedAt: Date
         var isStopping = false
         var sessions: [String: SessionWorker] = [:]
 
         init(
             config: MCPServerConfig,
             resolvedExecutable: String,
+            validatedWorkingDirectory: String?,
             environment: [String: String],
             primaryProcess: StdioProcess,
-            primaryBridge: MCPJSONRPCBridge,
-            startedAt: Date
+            primaryBridge: MCPJSONRPCBridge
         ) {
             self.serverID = config.id
             self.config = config
             self.resolvedExecutable = resolvedExecutable
+            self.validatedWorkingDirectory = validatedWorkingDirectory
             self.environment = environment
             self.primaryProcess = primaryProcess
             self.primaryBridge = primaryBridge
-            self.startedAt = startedAt
         }
+    }
+
+    @MainActor
+    private final class BridgeBox: @unchecked Sendable {
+        weak var bridge: MCPJSONRPCBridge?
     }
 
     private let shellEnvironment: ShellEnvironment
@@ -123,11 +121,6 @@ final class MCPProcessManager {
 
     // MARK: - Server Lifecycle
 
-    func isRunning(serverID: UUID) -> Bool {
-        guard let managed = managedServers[serverID] else { return false }
-        return !managed.isStopping
-    }
-
     func start(server: MCPServerConfig) {
         let serverID = server.id
         pendingStarts[serverID]?.cancel()
@@ -139,11 +132,9 @@ final class MCPProcessManager {
         onStatusChange?(serverID, .starting)
         emitLog(serverID, stream: .system, message: "Starting \(server.commandLineDisplay)...")
 
-        let task = Task { [weak self] in
-            guard let self else { return }
-            await self.launchPrimaryProcess(for: server)
+        pendingStarts[serverID] = Task { [weak self] in
+            await self?.launchPrimaryProcess(for: server)
         }
-        pendingStarts[serverID] = task
     }
 
     func stop(serverID: UUID) {
@@ -219,152 +210,87 @@ final class MCPProcessManager {
             throw MCPBridgeError.serverNotRunning
         }
 
-        let rawJSON: Any
+        let (messages, isBatch) = try decodeJSONRPCMessages(from: body)
+        let (session, spawnedNewSession) = try resolveOrSpawnSession(
+            in: managed,
+            messages: messages,
+            sessionID: sessionID
+        )
+        session.lastActivityAt = Date()
+
         do {
-            rawJSON = try JSONSerialization.jsonObject(with: body, options: [])
-        } catch {
-            throw MCPBridgeError.invalidJSON(error.localizedDescription)
-        }
+            var responsePayloads: [Data] = []
+            for message in messages {
+                if JSONRPCWire.isRequest(message) {
+                    let startedAt = ContinuousClock.now
+                    let prepared = try session.bridge.prepareRequest(message)
 
-        let isBatch: Bool
-        let messages: [[String: Any]]
-        if let single = rawJSON as? [String: Any] {
-            isBatch = false
-            messages = [single]
-        } else if let array = rawJSON as? [[String: Any]], !array.isEmpty {
-            isBatch = true
-            messages = array
-        } else {
-            throw MCPBridgeError.invalidJSON("Expected a JSON-RPC object or non-empty array")
-        }
-
-        let initMessage = messages.first { ($0["method"] as? String) == "initialize" }
-        let session: SessionWorker
-        if let initMessage {
-            let clientInfo = MCPTrafficAndSchemaParser.extractClientInfo(from: initMessage)
-            let requestedID = (sessionID?.isEmpty == false) ? sessionID! : UUID().uuidString
-            if let existing = managed.sessions[requestedID], !existing.isStopping {
-                session = existing
-                if let name = clientInfo.name {
-                    session.clientName = name
-                    session.clientVersion = clientInfo.version
-                    emitSessionsUpdate(for: managed)
+                    do {
+                        let routed = try await session.bridge.sendPreparedRequest(
+                            prepared,
+                            timeout: Self.requestTimeout
+                        )
+                        responsePayloads.append(routed.wireData)
+                        recordTrafficEvent(
+                            serverID: serverID,
+                            sessionID: session.id,
+                            clientName: session.clientName,
+                            metadata: prepared.metadata,
+                            routed: routed,
+                            startedAt: startedAt
+                        )
+                    } catch {
+                        recordTrafficError(
+                            serverID: serverID,
+                            sessionID: session.id,
+                            clientName: session.clientName,
+                            metadata: prepared.metadata,
+                            error: error,
+                            startedAt: startedAt
+                        )
+                        throw error
+                    }
+                } else {
+                    do {
+                        try session.bridge.sendNotification(message)
+                    } catch {
+                        throw MCPBridgeError.writeFailed(error.localizedDescription)
+                    }
                 }
-            } else {
-                session = try spawnSessionWorker(
-                    in: managed,
-                    sessionID: requestedID,
-                    clientName: clientInfo.name ?? "MCP Client",
-                    clientVersion: clientInfo.version
+            }
+
+            session.lastActivityAt = Date()
+            return responsePayloads.isEmpty
+                ? .accepted(sessionID: session.id)
+                : .responses(sessionID: session.id, payloads: responsePayloads, isBatch: isBatch)
+        } catch {
+            if spawnedNewSession {
+                terminateAndRemoveSession(
+                    sessionID: session.id,
+                    from: managed,
+                    reason: "Closed failed session for \(session.clientName) (\(shortID(session.id)))."
                 )
             }
-        } else if let provided = sessionID, !provided.isEmpty {
-            guard let existing = managed.sessions[provided], !existing.isStopping else {
-                throw MCPBridgeError.unknownSession
-            }
-            session = existing
-        } else {
-            throw MCPBridgeError.missingSessionID
+            throw error
         }
-
-        session.lastActivityAt = Date()
-
-        var responsePayloads: [Data] = []
-        for message in messages {
-            if JSONRPCWire.isRequest(message) {
-                let startedAt = ContinuousClock.now
-                let prepared = try session.bridge.prepareRequest(message)
-
-                do {
-                    let routed = try await session.bridge.sendPreparedRequest(prepared, timeout: .seconds(60))
-                    let durationMs = elapsedMilliseconds(since: startedAt)
-                    responsePayloads.append(routed.wireData)
-
-                    let event = MCPTrafficAndSchemaParser.makeTrafficEvent(
-                        serverID: serverID,
-                        sessionID: session.id,
-                        clientName: session.clientName,
-                        metadata: prepared.metadata,
-                        responseData: routed.wireData,
-                        rpcErrorMessage: routed.rpcErrorMessage,
-                        toolReturnedError: routed.toolReturnedError,
-                        statusCode: 200,
-                        durationMs: durationMs
-                    )
-                    onTrafficEvent?(serverID, event)
-                } catch {
-                    let durationMs = elapsedMilliseconds(since: startedAt)
-                    let event = MCPTrafficAndSchemaParser.makeTrafficEvent(
-                        serverID: serverID,
-                        sessionID: session.id,
-                        clientName: session.clientName,
-                        metadata: prepared.metadata,
-                        responseData: nil,
-                        rpcErrorMessage: nil,
-                        toolReturnedError: false,
-                        statusCode: statusCode(for: error),
-                        durationMs: durationMs,
-                        forcedErrorMessage: error.localizedDescription
-                    )
-                    onTrafficEvent?(serverID, event)
-                    throw error
-                }
-            } else {
-                do {
-                    try session.bridge.sendNotification(message)
-                } catch {
-                    throw MCPBridgeError.writeFailed(error.localizedDescription)
-                }
-            }
-        }
-
-        session.lastActivityAt = Date()
-
-        if responsePayloads.isEmpty {
-            return .accepted(sessionID: session.id)
-        }
-        return .responses(sessionID: session.id, payloads: responsePayloads, isBatch: isBatch)
     }
 
     func openEventStream(
         serverID: UUID,
         sessionID: String?
     ) async throws -> (sessionID: String, stream: AsyncStream<Data>) {
-        guard let managed = managedServers[serverID], !managed.isStopping else {
-            throw MCPBridgeError.serverNotRunning
-        }
-        guard let sessionID, !sessionID.isEmpty else {
-            throw MCPBridgeError.missingSessionID
-        }
-        guard let session = managed.sessions[sessionID], !session.isStopping else {
-            throw MCPBridgeError.unknownSession
-        }
-
+        let (_, session) = try activeSession(serverID: serverID, sessionID: sessionID)
         session.lastActivityAt = Date()
-        let stream = session.bridge.openSSEStream()
-        return (session.id, stream)
+        return (session.id, session.bridge.openSSEStream())
     }
 
     func deleteSession(serverID: UUID, sessionID: String?) async throws {
-        guard let managed = managedServers[serverID], !managed.isStopping else {
-            throw MCPBridgeError.serverNotRunning
-        }
-        guard let sessionID, !sessionID.isEmpty else {
-            throw MCPBridgeError.missingSessionID
-        }
-        guard let session = managed.sessions.removeValue(forKey: sessionID) else {
-            throw MCPBridgeError.unknownSession
-        }
-
-        session.isStopping = true
-        session.bridge.close()
-        session.process.terminate()
-        emitLog(
-            serverID,
-            stream: .system,
-            message: "Closed client session for \(session.clientName) (\(shortID(session.id)))."
+        let (managed, session) = try activeSession(serverID: serverID, sessionID: sessionID)
+        terminateAndRemoveSession(
+            sessionID: session.id,
+            from: managed,
+            reason: "Closed client session for \(session.clientName) (\(shortID(session.id)))."
         )
-        emitSessionsUpdate(for: managed)
     }
 
     // MARK: - Built-in Inspector & Tool Playground (Runs on Primary Worker)
@@ -396,56 +322,40 @@ final class MCPProcessManager {
             )
         }
 
-        var tools: [MCPToolInfo] = []
-        var resources: [MCPResourceInfo] = []
-        var prompts: [MCPPromptInfo] = []
-        var toolsError: String?
-
-        do {
-            let response = try await managed.primaryBridge.sendInternalRequest(
-                method: "tools/list",
-                params: [:]
-            )
-            if let errorMessage = MCPTrafficAndSchemaParser.extractJSONRPCErrorMessage(from: response) {
-                toolsError = errorMessage
-            } else if let result = response["result"] as? [String: Any],
-                      let rawTools = result["tools"] as? [[String: Any]] {
-                tools = rawTools.compactMap(MCPTrafficAndSchemaParser.parseToolInfo)
-            }
-        } catch {
-            toolsError = error.localizedDescription
-        }
-
-        if let response = try? await managed.primaryBridge.sendInternalRequest(
+        let toolsOutcome = await fetchPaginatedCapability(
+            bridge: managed.primaryBridge,
+            method: "tools/list",
+            resultKey: "tools",
+            timeout: .seconds(25),
+            parser: MCPTrafficAndSchemaParser.parseToolInfo
+        )
+        let resourcesOutcome = await fetchPaginatedCapability(
+            bridge: managed.primaryBridge,
             method: "resources/list",
-            params: [:],
-            timeout: .seconds(10)
-        ),
-           MCPTrafficAndSchemaParser.extractJSONRPCErrorMessage(from: response) == nil,
-           let result = response["result"] as? [String: Any],
-           let rawResources = result["resources"] as? [[String: Any]] {
-            resources = rawResources.compactMap(MCPTrafficAndSchemaParser.parseResourceInfo)
-        }
-
-        if let response = try? await managed.primaryBridge.sendInternalRequest(
+            resultKey: "resources",
+            timeout: .seconds(10),
+            parser: MCPTrafficAndSchemaParser.parseResourceInfo
+        )
+        let promptsOutcome = await fetchPaginatedCapability(
+            bridge: managed.primaryBridge,
             method: "prompts/list",
-            params: [:],
-            timeout: .seconds(10)
-        ),
-           MCPTrafficAndSchemaParser.extractJSONRPCErrorMessage(from: response) == nil,
-           let result = response["result"] as? [String: Any],
-           let rawPrompts = result["prompts"] as? [[String: Any]] {
-            prompts = rawPrompts.compactMap(MCPTrafficAndSchemaParser.parsePromptInfo)
-        }
+            resultKey: "prompts",
+            timeout: .seconds(10),
+            parser: MCPTrafficAndSchemaParser.parsePromptInfo
+        )
+
+        let errorMessage = (toolsOutcome.items.isEmpty && resourcesOutcome.items.isEmpty && promptsOutcome.items.isEmpty)
+            ? toolsOutcome.errorMessage
+            : nil
 
         return MCPServerCapabilitiesSnapshot(
             serverName: managed.primaryBridge.serverName,
             serverVersion: managed.primaryBridge.serverVersion,
-            tools: tools,
-            resources: resources,
-            prompts: prompts,
+            tools: toolsOutcome.items,
+            resources: resourcesOutcome.items,
+            prompts: promptsOutcome.items,
             inspectedAt: Date(),
-            errorMessage: (tools.isEmpty && resources.isEmpty && prompts.isEmpty) ? toolsError : nil
+            errorMessage: errorMessage
         )
     }
 
@@ -455,53 +365,59 @@ final class MCPProcessManager {
         argumentsJSON: [String: Any]
     ) async -> MCPToolCallResult {
         let startedAt = ContinuousClock.now
-        guard let managed = managedServers[serverID], !managed.isStopping else {
-            return MCPToolCallResult(
-                isError: true,
-                textContent: "Server is not running.",
-                rawJSON: "{}",
-                durationMs: 0,
-                executedAt: Date()
-            )
-        }
+        let requestMessage: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "tools/call",
+            "params": [
+                "name": toolName,
+                "arguments": argumentsJSON,
+            ],
+        ]
+        var metadata = MCPTrafficAndSchemaParser.extractRequestMetadata(from: requestMessage)
 
         do {
+            guard let managed = managedServers[serverID], !managed.isStopping else {
+                throw MCPBridgeError.serverNotRunning
+            }
             try await managed.primaryBridge.ensureInitialized(timeout: .seconds(25))
-            let requestMessage: [String: Any] = [
-                "jsonrpc": "2.0",
-                "id": 0,
-                "method": "tools/call",
-                "params": [
-                    "name": toolName,
-                    "arguments": argumentsJSON,
-                ],
-            ]
             let prepared = try managed.primaryBridge.prepareRequest(requestMessage)
-            let routed = try await managed.primaryBridge.sendPreparedRequest(prepared, timeout: .seconds(60))
+            metadata = prepared.metadata
+            let routed = try await managed.primaryBridge.sendPreparedRequest(
+                prepared,
+                timeout: Self.requestTimeout
+            )
             let durationMs = elapsedMilliseconds(since: startedAt)
 
-            let event = MCPTrafficAndSchemaParser.makeTrafficEvent(
+            recordTrafficEvent(
                 serverID: serverID,
                 sessionID: "playground",
                 clientName: "Playground",
-                metadata: prepared.metadata,
-                responseData: routed.wireData,
-                rpcErrorMessage: routed.rpcErrorMessage,
-                toolReturnedError: routed.toolReturnedError,
-                statusCode: 200,
-                durationMs: durationMs
+                metadata: metadata,
+                routed: routed,
+                startedAt: startedAt
             )
-            onTrafficEvent?(serverID, event)
-
             return MCPTrafficAndSchemaParser.parseToolCallResult(
                 from: routed.wireData,
                 durationMs: durationMs
             )
         } catch {
             let durationMs = elapsedMilliseconds(since: startedAt)
+            let message = (error as? MCPBridgeError == .serverNotRunning)
+                ? "Server is not running."
+                : error.localizedDescription
+            recordTrafficError(
+                serverID: serverID,
+                sessionID: "playground",
+                clientName: "Playground",
+                metadata: metadata,
+                error: error,
+                startedAt: startedAt,
+                overrideMessage: message
+            )
             return MCPToolCallResult(
                 isError: true,
-                textContent: error.localizedDescription,
+                textContent: message,
                 rawJSON: "{}",
                 durationMs: durationMs,
                 executedAt: Date()
@@ -513,10 +429,7 @@ final class MCPProcessManager {
 
     private func launchPrimaryProcess(for server: MCPServerConfig) async {
         let serverID = server.id
-        var env = await shellEnvironment.environment()
-        for (key, value) in server.environment {
-            env[key] = value
-        }
+        let env = await shellEnvironment.sanitizedProcessEnvironment(merging: server.environment)
 
         let lookup = await shellEnvironment.resolveExecutable(server.command, extraPATH: env["PATH"])
         guard !Task.isCancelled else { return }
@@ -533,53 +446,33 @@ final class MCPProcessManager {
             return
         }
 
+        let workingDir = resolveWorkingDirectory(server.workingDirectory, serverID: serverID)
+
         do {
-            let bridgeBox = BridgeBox()
-            let process = try StdioProcess(
+            let (process, bridge) = try spawnManagedProcess(
+                serverID: serverID,
                 executablePath: resolvedExecutable,
                 arguments: server.args,
                 environment: env,
-                workingDirectory: server.workingDirectory,
-                onStdoutLine: { lineData in
-                    Task { @MainActor in
-                        bridgeBox.bridge?.handleStdoutLine(lineData)
-                    }
-                },
-                onStderrLine: { [weak self] line in
-                    Task { @MainActor [weak self] in
-                        self?.emitLog(serverID, stream: .stderr, message: line)
-                    }
-                },
+                workingDirectory: workingDir,
+                logPrefix: nil,
                 onExit: { [weak self] exitStatus in
-                    Task { @MainActor [weak self] in
-                        self?.handlePrimaryExit(serverID: serverID, exitStatus: exitStatus)
-                    }
+                    self?.handlePrimaryExit(serverID: serverID, exitStatus: exitStatus)
                 }
             )
 
-            let bridge = MCPJSONRPCBridge(process: process)
-            bridge.onNonJSONStdout = { [weak self] text in
-                self?.emitLog(serverID, stream: .stdout, message: text)
-            }
-            bridgeBox.bridge = bridge
-
             let startedAt = Date()
-            let managed = ManagedServer(
+            managedServers[serverID] = ManagedServer(
                 config: server,
                 resolvedExecutable: resolvedExecutable,
+                validatedWorkingDirectory: workingDir,
                 environment: env,
                 primaryProcess: process,
-                primaryBridge: bridge,
-                startedAt: startedAt
+                primaryBridge: bridge
             )
-            managedServers[serverID] = managed
             pendingStarts.removeValue(forKey: serverID)
 
-            emitLog(
-                serverID,
-                stream: .system,
-                message: "Started PID \(process.pid) (\(resolvedExecutable))."
-            )
+            emitLog(serverID, stream: .system, message: "Started PID \(process.pid) (\(resolvedExecutable)).")
             onStatusChange?(serverID, .running(pid: process.pid, startedAt: startedAt))
             onSessionsChange?(serverID, [])
         } catch {
@@ -590,57 +483,38 @@ final class MCPProcessManager {
         }
     }
 
-    @MainActor
-    private final class BridgeBox {
-        weak var bridge: MCPJSONRPCBridge?
-    }
-
     private func spawnSessionWorker(
         in managed: ManagedServer,
         sessionID: String,
         clientName: String,
         clientVersion: String?
     ) throws -> SessionWorker {
+        try enforceSessionCap(in: managed)
+
         let serverID = managed.serverID
         let tag = shortID(sessionID)
 
-        let bridgeBox = BridgeBox()
         let process: StdioProcess
+        let bridge: MCPJSONRPCBridge
         do {
-            process = try StdioProcess(
+            (process, bridge) = try spawnManagedProcess(
+                serverID: serverID,
                 executablePath: managed.resolvedExecutable,
                 arguments: managed.config.args,
                 environment: managed.environment,
-                workingDirectory: managed.config.workingDirectory,
-                onStdoutLine: { lineData in
-                    Task { @MainActor in
-                        bridgeBox.bridge?.handleStdoutLine(lineData)
-                    }
-                },
-                onStderrLine: { [weak self] line in
-                    Task { @MainActor [weak self] in
-                        self?.emitLog(serverID, stream: .stderr, message: "[\(tag)] \(line)")
-                    }
-                },
+                workingDirectory: managed.validatedWorkingDirectory,
+                logPrefix: "[\(tag)] ",
                 onExit: { [weak self] exitStatus in
-                    Task { @MainActor [weak self] in
-                        self?.handleSessionExit(
-                            serverID: serverID,
-                            sessionID: sessionID,
-                            exitStatus: exitStatus
-                        )
-                    }
+                    self?.handleSessionExit(
+                        serverID: serverID,
+                        sessionID: sessionID,
+                        exitStatus: exitStatus
+                    )
                 }
             )
         } catch {
             throw MCPBridgeError.writeFailed("Failed to spawn session process: \(error.localizedDescription)")
         }
-
-        let bridge = MCPJSONRPCBridge(process: process)
-        bridge.onNonJSONStdout = { [weak self] text in
-            self?.emitLog(serverID, stream: .stdout, message: "[\(tag)] \(text)")
-        }
-        bridgeBox.bridge = bridge
 
         let worker = SessionWorker(
             id: sessionID,
@@ -660,15 +534,61 @@ final class MCPProcessManager {
         return worker
     }
 
-    private func handlePrimaryExit(serverID: UUID, exitStatus: StdioProcess.ExitStatus) {
-        guard let managed = managedServers.removeValue(forKey: serverID) else {
-            return
+    /// Spawns a `StdioProcess` wired to a new `MCPJSONRPCBridge` with FIFO MainActor callback delivery.
+    private func spawnManagedProcess(
+        serverID: UUID,
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String],
+        workingDirectory: String?,
+        logPrefix: String?,
+        onExit: @escaping @MainActor (StdioProcess.ExitStatus) -> Void
+    ) throws -> (StdioProcess, MCPJSONRPCBridge) {
+        let bridgeBox = BridgeBox()
+        let prefix = logPrefix ?? ""
+
+        let process = try StdioProcess(
+            executablePath: executablePath,
+            arguments: arguments,
+            environment: environment,
+            workingDirectory: workingDirectory,
+            onStdoutLine: { lineData in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        bridgeBox.bridge?.handleStdoutLine(lineData)
+                    }
+                }
+            },
+            onStderrLine: { [weak self] line in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.emitLog(serverID, stream: .stderr, message: "\(prefix)\(line)")
+                    }
+                }
+            },
+            onExit: { exitStatus in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        onExit(exitStatus)
+                    }
+                }
+            }
+        )
+
+        let bridge = MCPJSONRPCBridge(process: process)
+        bridge.onNonJSONStdout = { [weak self] text in
+            self?.emitLog(serverID, stream: .stdout, message: "\(prefix)\(text)")
         }
+        bridgeBox.bridge = bridge
+        return (process, bridge)
+    }
+
+    private func handlePrimaryExit(serverID: UUID, exitStatus: StdioProcess.ExitStatus) {
+        guard let managed = managedServers.removeValue(forKey: serverID) else { return }
 
         let wasStopping = managed.isStopping
         managed.isStopping = true
 
-        // Tear down any client sessions tied to this server if the primary process died unexpectedly.
         for session in managed.sessions.values {
             session.isStopping = true
             session.bridge.close()
@@ -716,7 +636,107 @@ final class MCPProcessManager {
         emitSessionsUpdate(for: managed)
     }
 
-    // MARK: - Idle Session Reaper
+    // MARK: - Session Management & Idle Reaper
+
+    private func decodeJSONRPCMessages(from body: Data) throws -> ([[String: Any]], isBatch: Bool) {
+        let rawJSON: Any
+        do {
+            rawJSON = try JSONSerialization.jsonObject(with: body, options: [])
+        } catch {
+            throw MCPBridgeError.invalidJSON(error.localizedDescription)
+        }
+
+        if let single = rawJSON as? [String: Any] {
+            return ([single], false)
+        }
+        if let array = rawJSON as? [[String: Any]], !array.isEmpty {
+            return (array, true)
+        }
+        throw MCPBridgeError.invalidJSON("Expected a JSON-RPC object or non-empty array")
+    }
+
+    private func resolveOrSpawnSession(
+        in managed: ManagedServer,
+        messages: [[String: Any]],
+        sessionID: String?
+    ) throws -> (SessionWorker, spawnedNew: Bool) {
+        if let initMessage = messages.first(where: { ($0["method"] as? String) == "initialize" }) {
+            let clientInfo = MCPTrafficAndSchemaParser.extractClientInfo(from: initMessage)
+            let requestedID = (sessionID?.isEmpty == false) ? sessionID! : UUID().uuidString
+            if let existing = managed.sessions[requestedID], !existing.isStopping {
+                if let name = clientInfo.name {
+                    existing.clientName = name
+                    existing.clientVersion = clientInfo.version
+                    emitSessionsUpdate(for: managed)
+                }
+                return (existing, false)
+            }
+            let spawned = try spawnSessionWorker(
+                in: managed,
+                sessionID: requestedID,
+                clientName: clientInfo.name ?? "MCP Client",
+                clientVersion: clientInfo.version
+            )
+            return (spawned, true)
+        }
+
+        guard let provided = sessionID, !provided.isEmpty else {
+            throw MCPBridgeError.missingSessionID
+        }
+        guard let existing = managed.sessions[provided], !existing.isStopping else {
+            throw MCPBridgeError.unknownSession
+        }
+        return (existing, false)
+    }
+
+    private func activeSession(
+        serverID: UUID,
+        sessionID: String?
+    ) throws -> (ManagedServer, SessionWorker) {
+        guard let managed = managedServers[serverID], !managed.isStopping else {
+            throw MCPBridgeError.serverNotRunning
+        }
+        guard let sessionID, !sessionID.isEmpty else {
+            throw MCPBridgeError.missingSessionID
+        }
+        guard let session = managed.sessions[sessionID], !session.isStopping else {
+            throw MCPBridgeError.unknownSession
+        }
+        return (managed, session)
+    }
+
+    private func enforceSessionCap(in managed: ManagedServer) throws {
+        guard managed.sessions.count >= Self.maxSessionsPerServer else { return }
+
+        let candidate = managed.sessions.values
+            .filter { !$0.isStopping && !$0.bridge.hasActiveSSEStreams && !$0.bridge.hasPendingRequests }
+            .min(by: { $0.lastActivityAt < $1.lastActivityAt })
+
+        guard let victim = candidate else {
+            throw MCPBridgeError.writeFailed(
+                "Maximum concurrent client sessions (\(Self.maxSessionsPerServer)) reached for \(managed.config.name)."
+            )
+        }
+
+        terminateAndRemoveSession(
+            sessionID: victim.id,
+            from: managed,
+            reason: "Evicted oldest idle session for \(victim.clientName) (\(shortID(victim.id))) to stay within \(Self.maxSessionsPerServer) session limit."
+        )
+    }
+
+    private func terminateAndRemoveSession(
+        sessionID: String,
+        from managed: ManagedServer,
+        reason: String
+    ) {
+        guard let session = managed.sessions.removeValue(forKey: sessionID) else { return }
+        session.isStopping = true
+        session.bridge.close()
+        session.process.terminate()
+        emitLog(managed.serverID, stream: .system, message: reason)
+        emitSessionsUpdate(for: managed)
+    }
 
     private func startSessionReaper() {
         reaperTask = Task { [weak self] in
@@ -731,30 +751,134 @@ final class MCPProcessManager {
     private func reapIdleSessions(now: Date) {
         for managed in managedServers.values where !managed.isStopping {
             let expiredIDs = managed.sessions.values.compactMap { session -> String? in
-                guard !session.bridge.hasActiveSSEStreams else { return nil }
-                guard now.timeIntervalSince(session.lastActivityAt) >= Self.sessionIdleTimeout else {
+                guard !session.bridge.hasActiveSSEStreams,
+                      !session.bridge.hasPendingRequests,
+                      now.timeIntervalSince(session.lastActivityAt) >= Self.sessionIdleTimeout else {
                     return nil
                 }
                 return session.id
             }
 
-            guard !expiredIDs.isEmpty else { continue }
             for sessionID in expiredIDs {
-                guard let session = managed.sessions.removeValue(forKey: sessionID) else { continue }
-                session.isStopping = true
-                session.bridge.close()
-                session.process.terminate()
-                emitLog(
-                    managed.serverID,
-                    stream: .system,
-                    message: "Reaped idle session for \(session.clientName) (\(shortID(session.id)))."
+                guard let session = managed.sessions[sessionID] else { continue }
+                terminateAndRemoveSession(
+                    sessionID: sessionID,
+                    from: managed,
+                    reason: "Reaped idle session for \(session.clientName) (\(shortID(session.id)))."
                 )
             }
-            emitSessionsUpdate(for: managed)
         }
     }
 
-    // MARK: - Helpers
+    // MARK: - Pagination, Traffic & Helpers
+
+    private func fetchPaginatedCapability<Item>(
+        bridge: MCPJSONRPCBridge,
+        method: String,
+        resultKey: String,
+        timeout: Duration,
+        parser: ([String: Any]) -> Item?
+    ) async -> (items: [Item], errorMessage: String?) {
+        var collected: [Item] = []
+        var cursor: String?
+        var seenCursors: Set<String> = []
+
+        for _ in 0..<Self.maxPaginationPages {
+            let params: [String: Any] = cursor.map { ["cursor": $0] } ?? [:]
+            do {
+                let response = try await bridge.sendInternalRequest(
+                    method: method,
+                    params: params,
+                    timeout: timeout
+                )
+                if MCPTrafficAndSchemaParser.isMethodNotFoundError(in: response) {
+                    return (collected, nil)
+                }
+                if let errorMessage = MCPTrafficAndSchemaParser.extractJSONRPCErrorMessage(from: response) {
+                    return (collected, errorMessage)
+                }
+                guard let result = response["result"] as? [String: Any] else { break }
+                if let rawItems = result[resultKey] as? [[String: Any]] {
+                    collected.append(contentsOf: rawItems.compactMap(parser))
+                }
+                guard let nextCursor = result["nextCursor"] as? String,
+                      !nextCursor.isEmpty,
+                      seenCursors.insert(nextCursor).inserted else {
+                    break
+                }
+                cursor = nextCursor
+            } catch {
+                return (collected, error.localizedDescription)
+            }
+        }
+        return (collected, nil)
+    }
+
+    private func recordTrafficEvent(
+        serverID: UUID,
+        sessionID: String,
+        clientName: String,
+        metadata: MCPTrafficAndSchemaParser.RequestMetadata,
+        routed: JSONRPCWire.RoutedResponse,
+        startedAt: ContinuousClock.Instant
+    ) {
+        let event = MCPTrafficAndSchemaParser.makeTrafficEvent(
+            serverID: serverID,
+            sessionID: sessionID,
+            clientName: clientName,
+            metadata: metadata,
+            responseData: routed.wireData,
+            rpcErrorMessage: routed.rpcErrorMessage,
+            toolReturnedError: routed.toolReturnedError,
+            statusCode: 200,
+            durationMs: elapsedMilliseconds(since: startedAt)
+        )
+        onTrafficEvent?(serverID, event)
+    }
+
+    private func recordTrafficError(
+        serverID: UUID,
+        sessionID: String,
+        clientName: String,
+        metadata: MCPTrafficAndSchemaParser.RequestMetadata,
+        error: Error,
+        startedAt: ContinuousClock.Instant,
+        overrideMessage: String? = nil
+    ) {
+        let event = MCPTrafficAndSchemaParser.makeTrafficEvent(
+            serverID: serverID,
+            sessionID: sessionID,
+            clientName: clientName,
+            metadata: metadata,
+            responseData: nil,
+            rpcErrorMessage: nil,
+            toolReturnedError: false,
+            statusCode: statusCode(for: error),
+            durationMs: elapsedMilliseconds(since: startedAt),
+            forcedErrorMessage: overrideMessage ?? error.localizedDescription
+        )
+        onTrafficEvent?(serverID, event)
+    }
+
+    private func resolveWorkingDirectory(_ configured: String?, serverID: UUID) -> String? {
+        guard let configured else { return nil }
+        let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDirectory),
+           isDirectory.boolValue {
+            return expanded
+        }
+
+        emitLog(
+            serverID,
+            stream: .system,
+            message: "Working directory '\(expanded)' does not exist; using default working directory."
+        )
+        return nil
+    }
 
     private func emitSessionsUpdate(for managed: ManagedServer) {
         let snapshots = managed.sessions.values

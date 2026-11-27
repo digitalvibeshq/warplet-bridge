@@ -7,6 +7,71 @@ actor ShellEnvironment {
     private static let shellTimeoutSeconds: TimeInterval = 5
     private static let missRefreshCooldown: TimeInterval = 5
 
+    /// Minimal set of shell environment keys inherited by spawned MCP servers:
+    /// baseline OS/locale, XDG, TLS/proxy, and common developer toolchain variables.
+    /// Avoids leaking unrelated API keys or tokens exported in shell rc files;
+    /// per-server secrets are supplied explicitly via `MCPServerConfig.environment`.
+    static let allowedInheritedKeys: Set<String> = [
+        // Baseline OS & locale
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "NO_COLOR",
+        // XDG directories
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        // TLS & HTTP proxy
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        // Common developer toolchains & runtime sockets
+        "NVM_DIR",
+        "PYENV_ROOT",
+        "JAVA_HOME",
+        "DOCKER_HOST",
+        "SSH_AUTH_SOCK",
+        "VOLTA_HOME",
+        "PNPM_HOME",
+        "BUN_INSTALL",
+        "DENO_DIR",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "GOPATH",
+        "GOROOT",
+        "VIRTUAL_ENV",
+        "UV_CACHE_DIR",
+        "UV_PYTHON_INSTALL_DIR",
+        "ASDF_DIR",
+        "ASDF_DATA_DIR",
+        "FNM_DIR",
+        "RBENV_ROOT",
+        "HOMEBREW_PREFIX",
+        "HOMEBREW_CELLAR",
+        "HOMEBREW_REPOSITORY",
+    ]
+
+    /// Safe variable-name prefixes inherited from the login shell (e.g. npm/mise settings).
+    static let allowedInheritedPrefixes: [String] = [
+        "NPM_CONFIG_",
+        "npm_config_",
+        "MISE_",
+    ]
+
     private var cachedEnvironment: [String: String]?
     private var cachedAt: Date?
     private var inFlightLoad: Task<[String: String], Never>?
@@ -33,6 +98,44 @@ actor ShellEnvironment {
         cachedEnvironment = hydrated
         cachedAt = Date()
         return hydrated
+    }
+
+    /// Builds a trimmed child process environment from the hydrated shell environment plus the
+    /// server's explicit environment overrides.
+    func sanitizedProcessEnvironment(merging serverEnv: [String: String]) async -> [String: String] {
+        let shellEnv = await environment()
+        return Self.buildSanitizedProcessEnvironment(shellEnv: shellEnv, serverEnv: serverEnv)
+    }
+
+    /// Pure helper suitable for unit testing: filters `shellEnv` to allowed keys/prefixes,
+    /// ensures baseline `HOME`/`PATH`, then applies `serverEnv` overrides.
+    static func buildSanitizedProcessEnvironment(
+        shellEnv: [String: String],
+        serverEnv: [String: String]
+    ) -> [String: String] {
+        var result: [String: String] = [:]
+        for (key, value) in shellEnv where !value.isEmpty {
+            if isAllowedInheritedKey(key) {
+                result[key] = value
+            }
+        }
+        if result["HOME"] == nil {
+            result["HOME"] = NSHomeDirectory()
+        }
+        if result["PATH"] == nil {
+            result["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        }
+        for (key, value) in serverEnv {
+            result[key] = value
+        }
+        return result
+    }
+
+    static func isAllowedInheritedKey(_ key: String) -> Bool {
+        if allowedInheritedKeys.contains(key) {
+            return true
+        }
+        return allowedInheritedPrefixes.contains { key.hasPrefix($0) }
     }
 
     /// Resolves `command` to an executable file path using the hydrated login shell `PATH`.
@@ -111,10 +214,11 @@ actor ShellEnvironment {
         ]
 
         let shellPath = fallback["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh"
-        // Prefer non-interactive login shell first (fast and avoids interactive prompts/rc hangs),
-        // then fall back to interactive login shell with a strict timeout.
-        let base = runWithTimeout(shell: shellPath, args: ["-l", "-c", "env -0"], timeout: shellTimeoutSeconds)
-            ?? runWithTimeout(shell: shellPath, args: ["-l", "-i", "-c", "env -0"], timeout: shellTimeoutSeconds)
+        // Try interactive login shell first (with a strict 5s timeout and /dev/null stdin) so
+        // zsh/bash users pick up PATH entries configured in ~/.zshrc or ~/.bashrc (nvm, mise, pyenv),
+        // falling back to non-interactive login shell if interactive rc hangs or fails.
+        let base = runWithTimeout(shell: shellPath, args: ["-l", "-i", "-c", "env -0"], timeout: shellTimeoutSeconds)
+            ?? runWithTimeout(shell: shellPath, args: ["-l", "-c", "env -0"], timeout: shellTimeoutSeconds)
             ?? fallback
 
         return ensureCommonPaths(in: base, extraPaths: extraPaths)
@@ -128,6 +232,9 @@ actor ShellEnvironment {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: shell)
         process.arguments = args
+        var probeEnv = ProcessInfo.processInfo.environment
+        probeEnv["TERM"] = "dumb"
+        process.environment = probeEnv
 
         let stdoutPipe = Pipe()
         process.standardOutput = stdoutPipe

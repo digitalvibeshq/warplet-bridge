@@ -1,5 +1,4 @@
 import Testing
-@testable import WarpletBridge
 
 @Suite("ShellCommandTokenizer")
 struct ShellCommandTokenizerTests {

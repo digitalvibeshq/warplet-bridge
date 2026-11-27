@@ -1,5 +1,16 @@
 import Foundation
 
+/// Errors thrown while bridging HTTP MCP requests to a stdio MCP server process.
+enum MCPBridgeError: Error, Sendable, Equatable {
+    case serverNotRunning
+    case invalidJSON(String)
+    case missingSessionID
+    case unknownSession
+    case processExited
+    case writeFailed(String)
+    case timeout
+}
+
 /// Represents a JSON-RPC 2.0 `id` (integer or string) preserved across internal ID rewriting.
 enum JSONRPCID: Hashable, Sendable {
     case int(Int64)
@@ -147,6 +158,10 @@ final class MCPJSONRPCBridge {
         !sseStreams.isEmpty
     }
 
+    var hasPendingRequests: Bool {
+        !pendingRequests.isEmpty
+    }
+
     init(process: StdioProcess) {
         self.process = process
     }
@@ -166,7 +181,7 @@ final class MCPJSONRPCBridge {
 
     func sendPreparedRequest(
         _ prepared: JSONRPCWire.PreparedRequest,
-        timeout: Duration = .seconds(60)
+        timeout: Duration = .seconds(300)
     ) async throws -> JSONRPCWire.RoutedResponse {
         guard !isClosed else { throw MCPBridgeError.processExited }
 
@@ -240,12 +255,13 @@ final class MCPJSONRPCBridge {
 
         let task = Task<Void, Error> { @MainActor [weak self] in
             guard let self else { throw MCPBridgeError.processExited }
+            let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
             let initParams: [String: Any] = [
                 "protocolVersion": "2025-03-26",
                 "capabilities": [String: Any](),
                 "clientInfo": [
                     "name": "Warplet Bridge",
-                    "version": "1.0",
+                    "version": appVersion,
                 ],
             ]
             let response = try await self.sendInternalRequest(

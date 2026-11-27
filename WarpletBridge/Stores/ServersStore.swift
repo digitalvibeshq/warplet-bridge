@@ -43,16 +43,16 @@ final class ServersStore {
         }
 
         self.processManager.onLog = { [weak self] serverID, entry in
-            self?.runtime(for: serverID).enqueueLog(entry)
+            self?.existingRuntime(for: serverID)?.enqueueLog(entry)
         }
         self.processManager.onStatusChange = { [weak self] serverID, status in
             self?.handleStatusChange(status, for: serverID)
         }
         self.processManager.onSessionsChange = { [weak self] serverID, sessions in
-            self?.runtime(for: serverID).sessions = sessions
+            self?.existingRuntime(for: serverID)?.sessions = sessions
         }
         self.processManager.onTrafficEvent = { [weak self] serverID, event in
-            self?.runtime(for: serverID).appendTrafficEvent(event)
+            self?.existingRuntime(for: serverID)?.appendTrafficEvent(event)
         }
         self.processManager.onUnexpectedCrash = { [weak self] serverID, reasonText in
             self?.handleUnexpectedCrash(serverID: serverID, reasonText: reasonText)
@@ -70,6 +70,13 @@ final class ServersStore {
         let created = ServerRuntime()
         runtimes[serverID] = created
         return created
+    }
+
+    /// Returns the runtime for `serverID` only if that server still exists (preventing late
+    /// callbacks from recreating a leaked `ServerRuntime` after `deleteServer`).
+    private func existingRuntime(for serverID: UUID) -> ServerRuntime? {
+        guard servers.contains(where: { $0.id == serverID }) else { return nil }
+        return runtimes[serverID]
     }
 
     // MARK: - Derived State
@@ -183,12 +190,11 @@ final class ServersStore {
     }
 
     func deleteServer(id: UUID) {
-        if let rt = runtimes[id] {
+        if let rt = runtimes.removeValue(forKey: id) {
             rt.cancelTasks()
         }
-        processManager.stop(serverID: id)
         servers.removeAll { $0.id == id }
-        runtimes.removeValue(forKey: id)
+        processManager.stop(serverID: id)
         if selectedServerID == id {
             selectedServerID = servers.first?.id
         }
@@ -247,23 +253,6 @@ final class ServersStore {
         processManager.start(server: server)
     }
 
-    func startAllServers() {
-        for server in servers where !runtime(for: server.id).status.isActive {
-            startServer(id: server.id)
-        }
-    }
-
-    func stopAllServers() {
-        for server in servers {
-            let rt = runtime(for: server.id)
-            rt.cancelTasks()
-            rt.capabilities = nil
-            if rt.status.isActive {
-                processManager.stop(serverID: server.id)
-            }
-        }
-    }
-
     func stopAllSync() {
         for rt in runtimes.values {
             rt.cancelTasks()
@@ -303,12 +292,8 @@ final class ServersStore {
 
     // MARK: - Config Discovery & Import
 
-    func discoverLocalConfigs() async -> [DiscoveredMCPServer] {
-        await configImporter.discoverAll()
-    }
-
     func discoverImportableServers() async -> [DiscoveredMCPServer] {
-        await discoverLocalConfigs()
+        await configImporter.discoverAll()
     }
 
     /// Returns an existing configured server that matches `parsed` by slug or command line, if any.
@@ -325,7 +310,7 @@ final class ServersStore {
         isScanningFirstLaunch = true
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let discovered = await self.discoverLocalConfigs()
+            let discovered = await self.discoverImportableServers()
             self.firstLaunchDiscovered = discovered
             self.isScanningFirstLaunch = false
             self.hasScannedFirstLaunch = true
@@ -372,7 +357,7 @@ final class ServersStore {
     // MARK: - Status, Crash Resilience & Icons
 
     private func handleStatusChange(_ status: ServerStatus, for serverID: UUID) {
-        let rt = runtime(for: serverID)
+        guard let rt = existingRuntime(for: serverID) else { return }
         rt.status = status
 
         switch status {
@@ -394,8 +379,8 @@ final class ServersStore {
     }
 
     private func handleUnexpectedCrash(serverID: UUID, reasonText: String) {
-        guard let server = servers.first(where: { $0.id == serverID }) else { return }
-        let rt = runtime(for: serverID)
+        guard let server = servers.first(where: { $0.id == serverID }),
+              let rt = existingRuntime(for: serverID) else { return }
 
         switch rt.recordCrash(at: Date()) {
         case .giveUp(let attempts):
@@ -447,7 +432,7 @@ final class ServersStore {
         Task { @MainActor [weak self] in
             guard let self else { return }
             if let data = await self.iconService.iconData(for: server) {
-                self.runtime(for: serverID).iconData = data
+                self.existingRuntime(for: serverID)?.iconData = data
             }
         }
     }

@@ -1,6 +1,5 @@
 import Foundation
 import Testing
-@testable import WarpletBridge
 
 @Suite("MCPTrafficAndSchemaParser")
 struct MCPTrafficAndSchemaParserTests {
@@ -86,5 +85,29 @@ struct MCPTrafficAndSchemaParserTests {
         let info = MCPTrafficAndSchemaParser.extractClientInfo(from: message)
         #expect(info.name == "Warplet")
         #expect(info.version == "1.2.3")
+    }
+
+    @Test("Identifies JSON-RPC -32601 Method not found errors cleanly")
+    func detectsMethodNotFound() {
+        #expect(
+            MCPTrafficAndSchemaParser.isMethodNotFoundError(in: [
+                "error": ["code": -32601, "message": "Method not found"],
+            ]) == true
+        )
+        #expect(
+            MCPTrafficAndSchemaParser.isMethodNotFoundError(in: [
+                "error": ["code": -32000, "message": "resources/list: method not found"],
+            ]) == true
+        )
+        #expect(
+            MCPTrafficAndSchemaParser.isMethodNotFoundError(in: [
+                "error": ["code": -32602, "message": "Invalid params"],
+            ]) == false
+        )
+        #expect(
+            MCPTrafficAndSchemaParser.isMethodNotFoundError(in: [
+                "result": ["tools": []],
+            ]) == false
+        )
     }
 }

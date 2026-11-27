@@ -162,8 +162,16 @@ private struct ServerRowView: View {
 
     @State private var isHovering = false
 
+    // Decoding on every body pass yields a new NSImage, which SwiftUI cross-fades as a changed image.
+    private static let iconCache = NSCache<NSData, NSImage>()
+
     private var iconImage: NSImage? {
-        iconData.flatMap(NSImage.init(data:))
+        guard let iconData else { return nil }
+        let key = iconData as NSData
+        if let cached = Self.iconCache.object(forKey: key) { return cached }
+        guard let image = NSImage(data: iconData) else { return nil }
+        Self.iconCache.setObject(image, forKey: key)
+        return image
     }
 
     var body: some View {
@@ -195,24 +203,20 @@ private struct ServerRowView: View {
 
             Spacer(minLength: 4)
 
-            if isHovering {
-                Button(action: onToggle) {
-                    Image(systemName: (status.isActive || isRestarting) ? "stop.fill" : "play.fill")
-                        .font(.caption)
-                        .frame(width: 20, height: 20)
-                }
-                .buttonStyle(.borderless)
-                .help((status.isActive || isRestarting) ? "Stop \(server.name)" : "Start \(server.name)")
-                .transition(.opacity)
+            Button(action: onToggle) {
+                Image(systemName: (status.isActive || isRestarting) ? "stop.fill" : "play.fill")
+                    .font(.caption)
+                    .frame(width: 20, height: 20)
             }
+            .buttonStyle(.borderless)
+            .help((status.isActive || isRestarting) ? "Stop \(server.name)" : "Start \(server.name)")
+            .opacity(isHovering ? 1 : 0)
+            .allowsHitTesting(isHovering)
+            .animation(.easeInOut(duration: 0.12), value: isHovering)
         }
         .padding(.vertical, 3)
         .contentShape(Rectangle())
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.12)) {
-                isHovering = hovering
-            }
-        }
+        .onHover { isHovering = $0 }
     }
 
     private var iconBadge: some View {
