@@ -30,6 +30,7 @@
       "kind": "group",
       "path": "WarpletBridge",
       "children": [
+        { "path": "Assets.xcassets", "target-membership": [ "WarpletBridge/resources" ] },
         { "path": "Info.plist" },
         { "path": "main.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
         { "path": "WarpletBridge.entitlements" },
@@ -40,6 +41,7 @@
             { "path": "MCPServerConfig.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "ServerRuntimeState.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "MCPServerInputParser.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "MCPInspectionModels.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
           ],
         }, {
           "kind": "group",
@@ -52,6 +54,8 @@
             { "path": "BridgeKeychain.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "LaunchAtLoginService.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "MCPConfigImporter.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "ServerIconService.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "CrashNotificationService.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
           ],
         }, {
           "kind": "group",
@@ -59,6 +63,9 @@
           "children": [
             { "path": "ServerSidebarView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "ServerLogView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "ServerOverviewTabView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "ServerTrafficTabView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "ClientConnectSheetView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "ServerEditorView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "SettingsView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "ViewFormatting.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
@@ -100,6 +107,7 @@
       "build-phases": [
         "compile-sources",
         "frameworks",
+        "resources",
       ],
       "package-product-members": [
         {
@@ -126,7 +134,7 @@
           "$(inherited)",
           "@executable_path/../Frameworks",
         ],
-        "PRODUCT_BUNDLE_IDENTIFIER": "dev.digitalvibes.WarpletBridge",
+        "PRODUCT_BUNDLE_IDENTIFIER": "dev.digitalvibes.warplet.bridge",
         "PROVISIONING_PROFILE_SPECIFIER": "",
         "SDKROOT": "macosx",
       },
