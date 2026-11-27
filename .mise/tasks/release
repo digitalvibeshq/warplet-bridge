@@ -9,8 +9,6 @@ repo="digitalvibeshq/warplet-bridge"
 app="WarpletBridge"
 out=".build/release/$version"
 sparkle_bin=".build/SourcePackages/artifacts/sparkle/Sparkle/bin"
-# Sparkle compares CFBundleVersion, so it must increase monotonically across releases.
-build_number="$(git rev-list --count HEAD)"
 
 team_id="5H2ALXUCTU"
 # CI provides secrets via env; locally they come from fnox (1Password cache).
@@ -35,14 +33,23 @@ signing_auth=(
   -authenticationKeyIssuerID "$asc_issuer_id"
 )
 
+# In CI the pushed tag selects the commit; locally the task releases HEAD and creates the tag.
 if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-  echo "error: tag $tag already exists" >&2
-  exit 1
+  if [[ "${GITHUB_ACTIONS:-}" != "true" ]]; then
+    echo "error: tag $tag already exists" >&2
+    exit 1
+  fi
+  create_tag=false
+  commit="$(git rev-parse "$tag^{commit}")"
+else
+  create_tag=true
+  commit="$(git rev-parse HEAD)"
 fi
+# Sparkle compares CFBundleVersion, so it must increase monotonically across releases.
+build_number="$(git rev-list --count "$commit")"
 
 # Build from a checkout of the released commit so concurrent edits in the
 # working tree can't end up in the release.
-commit="$(git rev-parse HEAD)"
 src="$out/src"
 rm -rf "$out"
 git worktree prune
@@ -100,7 +107,8 @@ xcodebuild -exportArchive \
 
 # The shared Keychain group needs a Developer ID profile embedded, otherwise
 # Data Protection Keychain calls fail with errSecMissingEntitlement on users' Macs.
-exported="$out/export/$app.app"
+exported="$(find "$out/export" -maxdepth 1 -name '*.app' -print -quit)"
+app_name="$(basename "$exported" .app)"
 access_group="$team_id.dev.digitalvibes.warplet.bridge"
 if [[ ! -f "$exported/Contents/embedded.provisionprofile" ]]; then
   echo "error: no embedded.provisionprofile in exported app" >&2
@@ -118,17 +126,36 @@ if [[ "$signature" != *"Authority=Developer ID Application"* ]]; then
   exit 1
 fi
 
-echo "==> Notarizing"
-ditto -c -k --keepParent "$out/export/$app.app" "$out/notarize.zip"
-xcrun notarytool submit "$out/notarize.zip" \
-  --key "$asc_key_path" \
-  --key-id "$asc_key_id" \
-  --issuer "$asc_issuer_id" \
-  --wait
-xcrun stapler staple "$out/export/$app.app"
+notarize() {
+  xcrun notarytool submit "$1" \
+    --key "$asc_key_path" \
+    --key-id "$asc_key_id" \
+    --issuer "$asc_issuer_id" \
+    --wait
+}
 
-zip_name="$app-$version.zip"
-ditto -c -k --keepParent "$out/export/$app.app" "$out/dist/$zip_name"
+# The app is stapled before packaging so it still passes Gatekeeper offline
+# after users copy it out of the DMG.
+echo "==> Notarizing app"
+ditto -c -k --keepParent "$exported" "$out/notarize.zip"
+notarize "$out/notarize.zip"
+xcrun stapler staple "$exported"
+
+echo "==> Building DMG"
+dmg_name="$app-$version.dmg"
+dmg_root="$out/dmg"
+mkdir -p "$dmg_root"
+ditto "$exported" "$dmg_root/$app_name.app"
+ln -s /Applications "$dmg_root/Applications"
+hdiutil create -volname "$app_name" -srcfolder "$dmg_root" -fs HFS+ -format UDZO -ov -quiet "$out/dist/$dmg_name"
+# Sign with the profile's certificate by hash; the keychain can hold several
+# identities named "Developer ID Application".
+signing_identity="$(security cms -D -i "$profile" | plutil -extract DeveloperCertificates.0 raw -o - - | base64 -d | openssl x509 -inform der -noout -fingerprint -sha1 | cut -d= -f2 | tr -d :)"
+codesign --sign "$signing_identity" --timestamp "$out/dist/$dmg_name"
+
+echo "==> Notarizing DMG"
+notarize "$out/dist/$dmg_name"
+xcrun stapler staple "$out/dist/$dmg_name"
 
 echo "==> Generating appcast"
 printf '%s' "$sparkle_key" | "$sparkle_bin/generate_appcast" \
@@ -138,10 +165,12 @@ printf '%s' "$sparkle_key" | "$sparkle_bin/generate_appcast" \
   "$out/dist"
 
 echo "==> Publishing $tag"
-git tag "$tag" "$commit"
-git push origin "$tag"
+if [[ "$create_tag" == "true" ]]; then
+  git tag "$tag" "$commit"
+  git push origin "$tag"
+fi
 gh release create "$tag" \
-  "$out/dist/$zip_name" \
+  "$out/dist/$dmg_name" \
   "$out/dist/appcast.xml" \
   --repo "$repo" \
   --title "$tag" \
