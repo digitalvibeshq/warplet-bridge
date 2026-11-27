@@ -88,6 +88,13 @@ enum AppPresentationMode: String, CaseIterable, Codable, Hashable, Sendable {
     }
 }
 
+/// External Warplet links shared across menus and Settings.
+enum WarpletLinks {
+    static let websiteURL = URL(string: "https://warplet.app")!
+    static let appStoreURL = URL(string: "https://apps.apple.com/us/app/warplet-connect-local-mcp/id6771262709?mt=12")!
+    static let guidesURL = URL(string: "https://warplet.app/guides")!
+}
+
 /// A single timestamped log line captured from a managed server process or bridge lifecycle event.
 struct LogEntry: Identifiable, Hashable, Sendable {
     enum Stream: String, Sendable {

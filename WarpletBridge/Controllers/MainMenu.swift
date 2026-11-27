@@ -103,6 +103,31 @@ enum MainMenu {
             keyEquivalent: ""
         )
 
+        // Help menu
+        let helpMenuItem = NSMenuItem()
+        mainMenu.addItem(helpMenuItem)
+        let helpMenu = NSMenu(title: "Help")
+        helpMenuItem.submenu = helpMenu
+
+        helpMenu.addItem(
+            withTitle: "Get Warplet",
+            action: #selector(AppDelegate.openWarpletWebsite(_:)),
+            keyEquivalent: ""
+        )
+        helpMenu.addItem(
+            withTitle: "Download Warplet on the App Store",
+            action: #selector(AppDelegate.openWarpletAppStore(_:)),
+            keyEquivalent: ""
+        )
+        helpMenu.addItem(.separator())
+        helpMenu.addItem(
+            withTitle: "Warplet Guides",
+            action: #selector(AppDelegate.openWarpletGuides(_:)),
+            keyEquivalent: ""
+        )
+
+        NSApp.helpMenu = helpMenu
+
         return mainMenu
     }
 }

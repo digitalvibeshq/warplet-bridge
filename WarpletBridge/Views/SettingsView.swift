@@ -3,6 +3,7 @@ import SwiftUI
 /// SwiftUI leaf view presented inside an AppKit sheet for Bridge settings, Launch at Login, and Bearer token management.
 struct SettingsView: View {
     @Environment(BridgeStore.self) private var bridgeStore
+    @Environment(\.openURL) private var openURL
 
     let onClose: () -> Void
 
@@ -168,6 +169,35 @@ struct SettingsView: View {
                         }
                     }
                 }
+
+                Section {
+                    HStack(spacing: 12) {
+                        Image("WarpletLogo")
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: 38, height: 38)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Warplet")
+                                .font(.headline)
+                            Text("Connect ChatGPT, Claude, and Gemini to your local MCP servers.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Button {
+                            openURL(WarpletLinks.websiteURL)
+                        } label: {
+                            Label("Get Warplet", systemImage: "arrow.up.right")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.vertical, 2)
+                }
             }
             .formStyle(.grouped)
 
@@ -182,7 +212,7 @@ struct SettingsView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 520, height: 520)
+        .frame(width: 520, height: 610)
         .onAppear {
             portText = String(bridgeStore.port)
         }

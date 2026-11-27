@@ -330,4 +330,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     @objc func checkForUpdates(_ sender: Any?) {
         updaterController.checkForUpdates(sender)
     }
+
+    @objc func openWarpletWebsite(_ sender: Any?) {
+        NSWorkspace.shared.open(WarpletLinks.websiteURL)
+    }
+
+    @objc func openWarpletAppStore(_ sender: Any?) {
+        NSWorkspace.shared.open(WarpletLinks.appStoreURL)
+    }
+
+    @objc func openWarpletGuides(_ sender: Any?) {
+        NSWorkspace.shared.open(WarpletLinks.guidesURL)
+    }
 }
