@@ -1,9 +1,7 @@
-import AsyncHTTPClient
 import Foundation
 import HTTPTypes
 import Hummingbird
 import NIOCore
-import NIOHTTP1
 
 /// Snapshot of bridge configuration and runtime state pulled per incoming HTTP request.
 struct BridgeRoutingSnapshot: Sendable {
@@ -17,7 +15,7 @@ struct BridgeRoutingSnapshot: Sendable {
     let servers: [Server]
 }
 
-/// Localhost Hummingbird HTTP server (`127.0.0.1:<port>`) exposing `/servers` and `/mcp/<slug>`.
+/// Localhost Hummingbird HTTP server (`127.0.0.1:<port>`) exposing `/servers` and Streamable HTTP `/mcp/<slug>`.
 @MainActor
 final class BridgeHTTPServer {
     private struct ServersResponse: Codable, Sendable {
@@ -39,22 +37,21 @@ final class BridgeHTTPServer {
         let error: String
     }
 
-    private struct ProxyHandler: Sendable {
-        private static let hopByHopHeaders: Set<String> = [
-            "host",
-            "authorization",
-            "connection",
-            "keep-alive",
-            "proxy-authenticate",
-            "proxy-authorization",
-            "te",
-            "trailers",
-            "transfer-encoding",
-            "upgrade",
-            "content-length",
-        ]
+    private struct JSONRPCErrorResponse: Codable, Sendable {
+        struct Body: Codable, Sendable {
+            let code: Int
+            let message: String
+        }
 
-        let httpClient: HTTPClient
+        let jsonrpc = "2.0"
+        let error: Body
+    }
+
+    private struct RequestHandler: Sendable {
+        private static let maxRequestBodyBytes = 16 * 1024 * 1024
+        private static let sessionIDHeader = HTTPField.Name("Mcp-Session-Id")!
+
+        let processManager: MCPProcessManager
         let snapshotProvider: @Sendable () async -> BridgeRoutingSnapshot
 
         func buildRouter() -> Router<BasicRequestContext> {
@@ -88,17 +85,14 @@ final class BridgeHTTPServer {
             let methods: [HTTPRequest.Method] = [.post, .get, .delete, .options]
             for method in methods {
                 router.on("/mcp/:slug", method: method) { request, context in
-                    await handleMCPProxy(request: request, context: context)
-                }
-                router.on("/mcp/:slug/**", method: method) { request, context in
-                    await handleMCPProxy(request: request, context: context)
+                    await handleMCP(request: request, context: context)
                 }
             }
 
             return router
         }
 
-        private func handleMCPProxy(request: Request, context: BasicRequestContext) async -> Response {
+        private func handleMCP(request: Request, context: BasicRequestContext) async -> Response {
             let snapshot = await snapshotProvider()
             if let rejection = Self.validateSecurity(request: request, expectedToken: snapshot.bearerToken) {
                 return rejection
@@ -112,52 +106,171 @@ final class BridgeHTTPServer {
                 return Self.jsonError(status: .notFound, message: "Unknown MCP server '\(slug)'")
             }
 
-            guard let upstreamPort = server.status.internalPort else {
+            guard server.status.isRunning else {
                 return Self.jsonError(status: .serviceUnavailable, message: "MCP server '\(slug)' is not running")
             }
 
-            let prefix = "/mcp/\(slug)"
-            let fullPath = request.uri.path
-            let extraPath = fullPath.hasPrefix(prefix) ? String(fullPath.dropFirst(prefix.count)) : ""
+            let sessionID = request.headers[Self.sessionIDHeader]
 
-            var targetURL = "\(BridgeURL.base(port: upstreamPort))/mcp\(extraPath)"
-            if let query = request.uri.query, !query.isEmpty {
-                targetURL += "?\(query)"
+            switch request.method {
+            case .options:
+                var headers = HTTPFields()
+                headers[.allow] = "GET, POST, DELETE, OPTIONS"
+                return Response(status: .noContent, headers: headers)
+
+            case .post:
+                return await handlePost(request: request, serverID: server.config.id, sessionID: sessionID)
+
+            case .get:
+                return await handleGet(request: request, serverID: server.config.id, sessionID: sessionID)
+
+            case .delete:
+                return await handleDelete(serverID: server.config.id, sessionID: sessionID)
+
+            default:
+                var headers = HTTPFields()
+                headers[.allow] = "GET, POST, DELETE, OPTIONS"
+                return Response(status: .methodNotAllowed, headers: headers)
+            }
+        }
+
+        private func handlePost(request: Request, serverID: UUID, sessionID: String?) async -> Response {
+            let bodyBuffer: ByteBuffer
+            do {
+                bodyBuffer = try await request.body.collect(upTo: Self.maxRequestBodyBytes)
+            } catch {
+                return Self.jsonRPCError(status: .badRequest, code: -32700, message: "Failed to read request body: \(error.localizedDescription)")
             }
 
-            var upstreamRequest = HTTPClientRequest(url: targetURL)
-            upstreamRequest.method = HTTPMethod(rawValue: request.method.rawValue)
+            let bodyData = Data(buffer: bodyBuffer)
 
-            for field in request.headers {
-                let lower = field.name.rawName.lowercased()
-                guard !Self.hopByHopHeaders.contains(lower) else { continue }
-                upstreamRequest.headers.add(name: field.name.rawName, value: field.value)
+            do {
+                let result = try await processManager.handlePost(
+                    serverID: serverID,
+                    body: bodyData,
+                    sessionID: sessionID
+                )
+
+                switch result {
+                case .accepted(let activeSessionID):
+                    var headers = HTTPFields()
+                    headers[Self.sessionIDHeader] = activeSessionID
+                    return Response(status: .accepted, headers: headers)
+
+                case .responses(let activeSessionID, let payloads, let isBatch):
+                    var headers = HTTPFields()
+                    headers[Self.sessionIDHeader] = activeSessionID
+
+                    let accept = request.headers[.accept]?.lowercased() ?? ""
+                    if accept.contains("text/event-stream") {
+                        headers[.contentType] = "text/event-stream"
+                        headers[.cacheControl] = "no-cache"
+                        var sseData = Data()
+                        for payload in payloads {
+                            sseData.append(Self.sseEvent(data: payload))
+                        }
+                        return Response(
+                            status: .ok,
+                            headers: headers,
+                            body: .init(byteBuffer: ByteBuffer(bytes: sseData))
+                        )
+                    } else {
+                        headers[.contentType] = "application/json; charset=utf-8"
+                        let responseData: Data
+                        if isBatch {
+                            var combined = Data("[".utf8)
+                            for (index, payload) in payloads.enumerated() {
+                                if index > 0 { combined.append(0x2C) }
+                                combined.append(payload)
+                            }
+                            combined.append(0x5D)
+                            responseData = combined
+                        } else {
+                            responseData = payloads.first ?? Data("{}".utf8)
+                        }
+                        return Response(
+                            status: .ok,
+                            headers: headers,
+                            body: .init(byteBuffer: ByteBuffer(bytes: responseData))
+                        )
+                    }
+                }
+            } catch let error as MCPBridgeError {
+                return Self.response(for: error)
+            } catch {
+                return Self.jsonRPCError(status: .internalServerError, code: -32603, message: error.localizedDescription)
             }
+        }
 
-            if request.method != .get && request.method != .head {
-                upstreamRequest.body = .stream(request.body, length: .unknown)
+        private func handleGet(request: Request, serverID: UUID, sessionID: String?) async -> Response {
+            if let accept = request.headers[.accept]?.lowercased(),
+               !accept.contains("text/event-stream"),
+               !accept.contains("*/*") {
+                return Self.jsonError(status: .notAcceptable, message: "Client must accept text/event-stream")
             }
 
             do {
-                let upstreamResponse = try await httpClient.execute(upstreamRequest, timeout: .seconds(300))
-                let status = HTTPResponse.Status(code: Int(upstreamResponse.status.code))
-
-                var responseHeaders = HTTPFields()
-                for (name, value) in upstreamResponse.headers {
-                    let lower = name.lowercased()
-                    guard !Self.hopByHopHeaders.contains(lower) else { continue }
-                    if let fieldName = HTTPField.Name(name) {
-                        responseHeaders.append(HTTPField(name: fieldName, value: value))
-                    }
-                }
-
-                return Response(
-                    status: status,
-                    headers: responseHeaders,
-                    body: ResponseBody(asyncSequence: upstreamResponse.body)
+                let (activeSessionID, stream) = try await processManager.openEventStream(
+                    serverID: serverID,
+                    sessionID: sessionID
                 )
+
+                var headers = HTTPFields()
+                headers[.contentType] = "text/event-stream"
+                headers[.cacheControl] = "no-cache"
+                headers[Self.sessionIDHeader] = activeSessionID
+
+                let body = ResponseBody { writer in
+                    for await messageData in stream {
+                        let event = Self.sseEvent(data: messageData)
+                        try await writer.write(ByteBuffer(bytes: event))
+                    }
+                    try await writer.finish(nil)
+                }
+                return Response(status: .ok, headers: headers, body: body)
+            } catch let error as MCPBridgeError {
+                return Self.response(for: error)
             } catch {
-                return Self.jsonError(status: .badGateway, message: "Upstream gateway error: \(error.localizedDescription)")
+                return Self.jsonError(status: .internalServerError, message: error.localizedDescription)
+            }
+        }
+
+        private func handleDelete(serverID: UUID, sessionID: String?) async -> Response {
+            do {
+                try await processManager.deleteSession(serverID: serverID, sessionID: sessionID)
+                return Response(status: .noContent)
+            } catch let error as MCPBridgeError {
+                return Self.response(for: error)
+            } catch {
+                return Self.jsonError(status: .internalServerError, message: error.localizedDescription)
+            }
+        }
+
+        // MARK: - Helpers
+
+        private static func sseEvent(data: Data) -> Data {
+            var frame = Data("event: message\ndata: ".utf8)
+            frame.append(data)
+            frame.append(Data("\n\n".utf8))
+            return frame
+        }
+
+        private static func response(for error: MCPBridgeError) -> Response {
+            switch error {
+            case .serverNotRunning:
+                jsonError(status: .serviceUnavailable, message: "MCP server is not running")
+            case .invalidJSON(let detail):
+                jsonRPCError(status: .badRequest, code: -32700, message: "Invalid JSON-RPC payload: \(detail)")
+            case .missingSessionID:
+                jsonRPCError(status: .badRequest, code: -32600, message: "Missing Mcp-Session-Id header")
+            case .unknownSession:
+                jsonRPCError(status: .notFound, code: -32001, message: "Session not found")
+            case .processExited:
+                jsonRPCError(status: .badGateway, code: -32603, message: "MCP server process exited")
+            case .writeFailed(let detail):
+                jsonRPCError(status: .badGateway, code: -32603, message: "Failed to write to MCP process: \(detail)")
+            case .timeout:
+                jsonRPCError(status: .gatewayTimeout, code: -32603, message: "MCP server request timed out")
             }
         }
 
@@ -205,26 +318,27 @@ final class BridgeHTTPServer {
         private static func jsonError(status: HTTPResponse.Status, message: String) -> Response {
             jsonResponse(status: status, value: ErrorResponse(error: message))
         }
+
+        private static func jsonRPCError(status: HTTPResponse.Status, code: Int, message: String) -> Response {
+            jsonResponse(status: status, value: JSONRPCErrorResponse(error: .init(code: code, message: message)))
+        }
     }
 
-    private let httpClient: HTTPClient
+    private let processManager: MCPProcessManager
     private var serverTask: Task<Void, Never>?
 
     var onStatusChange: ((BridgeServerStatus) -> Void)?
 
-    init() {
-        var config = HTTPClient.Configuration()
-        config.timeout = .init(connect: .seconds(10), read: .seconds(300))
-        config.redirectConfiguration = .disallow
-        self.httpClient = HTTPClient(eventLoopGroupProvider: .singleton, configuration: config)
+    init(processManager: MCPProcessManager) {
+        self.processManager = processManager
     }
 
     func start(port: Int, snapshotProvider: @escaping @Sendable () async -> BridgeRoutingSnapshot) {
         stop()
         onStatusChange?(.starting)
 
-        let proxy = ProxyHandler(httpClient: httpClient, snapshotProvider: snapshotProvider)
-        let router = proxy.buildRouter()
+        let handler = RequestHandler(processManager: processManager, snapshotProvider: snapshotProvider)
+        let router = handler.buildRouter()
         let app = Application(
             router: router,
             configuration: .init(address: .hostname(BridgeURL.host, port: port)),
@@ -252,10 +366,5 @@ final class BridgeHTTPServer {
     func stop() {
         serverTask?.cancel()
         serverTask = nil
-    }
-
-    func shutdownClient() {
-        stop()
-        try? httpClient.syncShutdown()
     }
 }

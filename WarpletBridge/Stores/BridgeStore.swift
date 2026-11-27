@@ -108,7 +108,7 @@ final class BridgeStore {
     }
 
     func shutdown() {
-        httpServer.shutdownClient()
+        httpServer.stop()
     }
 
     func updatePort(_ newPort: Int) {

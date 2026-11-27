@@ -26,7 +26,7 @@ struct MCPServerConfig: Identifiable, Codable, Hashable, Sendable {
     var slug: String
     /// Human-readable name displayed in the sidebar and `/servers` manifest.
     var name: String
-    /// Full stdio command passed to `supergateway --stdio`, e.g. `npx -y foobar` or `/usr/bin/safaridriver --mcp`.
+    /// Full stdio command launched directly by the bridge, e.g. `npx -y foobar` or `/usr/bin/safaridriver --mcp`.
     var command: String
     /// Additional environment variables injected into the launched process.
     var environment: [String: String] = [:]

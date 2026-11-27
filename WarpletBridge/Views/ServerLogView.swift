@@ -119,7 +119,7 @@ struct ServerLogView: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                         .lineLimit(1)
-                } else if case .running(let pid, _) = status {
+                } else if case .running(let pid) = status {
                     Spacer()
                     Text("PID \(pid)")
                         .font(.caption.monospaced())
@@ -211,7 +211,7 @@ struct ServerLogView: View {
                         Text("No log output yet")
                             .font(.callout.weight(.medium))
                             .foregroundStyle(.secondary)
-                        Text("Start the server to stream supergateway and MCP process logs here.")
+                        Text("Start the server to stream MCP process logs here.")
                             .font(.caption)
                             .foregroundStyle(.tertiary)
                     }

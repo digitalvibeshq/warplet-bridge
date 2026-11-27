@@ -18,7 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let keychain = BridgeKeychain()
         let launchAtLogin = LaunchAtLoginService()
-        let httpServer = BridgeHTTPServer()
+        let httpServer = BridgeHTTPServer(processManager: processManager)
         let bridgeStore = BridgeStore(
             keychain: keychain,
             launchAtLogin: launchAtLogin,
@@ -42,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func installTerminationSignalHandlers() {
+        signal(SIGPIPE, SIG_IGN)
         for sig in [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)

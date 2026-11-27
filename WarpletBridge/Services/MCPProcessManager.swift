@@ -1,34 +1,107 @@
 import Darwin
 import Foundation
 
-/// Supervises child `supergateway` processes that expose configured stdio MCP servers over Streamable HTTP.
+/// Errors produced when bridging Streamable HTTP requests to a managed stdio MCP process.
+enum MCPBridgeError: Error, Sendable {
+    case serverNotRunning
+    case invalidJSON(String)
+    case missingSessionID
+    case unknownSession
+    case processExited
+    case writeFailed(String)
+    case timeout
+}
+
+/// Outcome of handling an incoming `POST /mcp/<slug>` JSON-RPC payload.
+enum MCPPostResult: Sendable {
+    case accepted(sessionID: String)
+    case responses(sessionID: String, payloads: [Data], isBatch: Bool)
+}
+
+/// Supervises configured stdio MCP child processes and bridges JSON-RPC messages and sessions directly over stdin/stdout.
 @MainActor
 final class MCPProcessManager {
+    private static let requestTimeout: Duration = .seconds(300)
+
+    private enum JSONRPCID: Sendable {
+        case int(Int64)
+        case double(Double)
+        case string(String)
+
+        init?(raw: Any) {
+            if let string = raw as? String {
+                self = .string(string)
+            } else if let number = raw as? NSNumber {
+                if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                    return nil
+                }
+                let doubleVal = number.doubleValue
+                let intVal = number.int64Value
+                if Double(intVal) == doubleVal {
+                    self = .int(intVal)
+                } else {
+                    self = .double(doubleVal)
+                }
+            } else {
+                return nil
+            }
+        }
+
+        var jsonValue: Any {
+            switch self {
+            case .int(let value): value
+            case .double(let value): value
+            case .string(let value): value
+            }
+        }
+    }
+
+    private final class PendingRequest {
+        let sessionID: String
+        let originalID: JSONRPCID
+        let continuation: CheckedContinuation<Data, Error>
+        var timeoutTask: Task<Void, Never>?
+
+        init(
+            sessionID: String,
+            originalID: JSONRPCID,
+            continuation: CheckedContinuation<Data, Error>
+        ) {
+            self.sessionID = sessionID
+            self.originalID = originalID
+            self.continuation = continuation
+        }
+    }
+
     private final class ManagedProcess {
         let serverID: UUID
         let generation: UInt64
         let process: Process
-        let internalPort: Int
+        let stdinPipe: Pipe
         let stdoutPipe: Pipe
         let stderrPipe: Pipe
         var stdoutBuffer = Data()
         var stderrBuffer = Data()
         var stoppingIntentionally = false
-        var readinessTask: Task<Void, Never>?
         var killFallbackTask: Task<Void, Never>?
+
+        var nextRequestID: Int64 = 1
+        var sessions: Set<String> = []
+        var pendingRequests: [Int64: PendingRequest] = [:]
+        var sseStreams: [UUID: (sessionID: String, continuation: AsyncStream<Data>.Continuation)] = [:]
 
         init(
             serverID: UUID,
             generation: UInt64,
             process: Process,
-            internalPort: Int,
+            stdinPipe: Pipe,
             stdoutPipe: Pipe,
             stderrPipe: Pipe
         ) {
             self.serverID = serverID
             self.generation = generation
             self.process = process
-            self.internalPort = internalPort
+            self.stdinPipe = stdinPipe
             self.stdoutPipe = stdoutPipe
             self.stderrPipe = stderrPipe
         }
@@ -49,13 +122,15 @@ final class MCPProcessManager {
         _ = await shell.environment()
     }
 
+    // MARK: - Process Lifecycle
+
     func start(server: MCPServerConfig, bridgePort: Int) async {
         let generation = nextGeneration(for: server.id)
 
         if let existing = processes.removeValue(forKey: server.id) {
             existing.stoppingIntentionally = true
-            existing.readinessTask?.cancel()
-            detachReaders(existing)
+            failAllActiveWork(for: existing, error: .processExited)
+            detachPipes(existing)
             terminate(existing)
         }
 
@@ -68,15 +143,6 @@ final class MCPProcessManager {
 
         onStatusChange?(server.id, .starting)
 
-        let internalPort: Int
-        do {
-            internalPort = try PortAllocator.allocateLocalPort()
-        } catch {
-            onLog?(server.id, LogEntry(stream: .system, message: "Failed to allocate localhost port: \(error.localizedDescription)"))
-            onStatusChange?(server.id, .failed(error.localizedDescription))
-            return
-        }
-
         var environment = await shell.environment()
         guard generations[server.id] == generation else { return }
 
@@ -85,18 +151,8 @@ final class MCPProcessManager {
         }
 
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = [
-            "npx",
-            "-y",
-            "supergateway",
-            "--stdio", trimmedCommand,
-            "--outputTransport", "streamableHttp",
-            "--stateful",
-            "--host", BridgeURL.host,
-            "--port", String(internalPort),
-            "--streamableHttpPath", "/mcp",
-        ]
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", trimmedCommand]
         process.environment = environment
 
         if let cwd = server.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !cwd.isEmpty {
@@ -108,28 +164,23 @@ final class MCPProcessManager {
             }
         }
 
+        let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
+        process.standardInput = stdinPipe
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
-        process.standardInput = FileHandle.nullDevice
 
         let managed = ManagedProcess(
             serverID: server.id,
             generation: generation,
             process: process,
-            internalPort: internalPort,
+            stdinPipe: stdinPipe,
             stdoutPipe: stdoutPipe,
             stderrPipe: stderrPipe
         )
 
-        onLog?(
-            server.id,
-            LogEntry(
-                stream: .system,
-                message: "Starting via supergateway on internal port \(internalPort): \(trimmedCommand)"
-            )
-        )
+        onLog?(server.id, LogEntry(stream: .system, message: "Starting: \(trimmedCommand)"))
 
         attachLineReader(handle: stdoutPipe.fileHandleForReading, serverID: server.id, generation: generation, stream: .stdout)
         attachLineReader(handle: stderrPipe.fileHandleForReading, serverID: server.id, generation: generation, stream: .stderr)
@@ -155,7 +206,7 @@ final class MCPProcessManager {
         do {
             try process.run()
         } catch {
-            detachReaders(managed)
+            detachPipes(managed)
             if processes[server.id] === managed {
                 processes.removeValue(forKey: server.id)
             }
@@ -166,47 +217,11 @@ final class MCPProcessManager {
         }
 
         let pid = process.processIdentifier
-        onLog?(server.id, LogEntry(stream: .system, message: "Launched supergateway (PID \(pid)), waiting for HTTP listener..."))
-
-        managed.readinessTask = Task { [weak self] in
-            let deadline = Date().addingTimeInterval(45)
-
-            while !Task.isCancelled && Date() < deadline {
-                guard let self, self.processes[serverID] === managed, !managed.stoppingIntentionally else {
-                    return
-                }
-                if !managed.process.isRunning {
-                    return
-                }
-                let ready = await Task.detached(priority: .utility) {
-                    PortAllocator.isPortAcceptingConnections(internalPort)
-                }.value
-                if ready {
-                    guard self.processes[serverID] === managed, !managed.stoppingIntentionally else {
-                        return
-                    }
-                    self.onLog?(
-                        serverID,
-                        LogEntry(stream: .system, message: "Ready at \(server.endpointURL(port: bridgePort))")
-                    )
-                    self.onStatusChange?(serverID, .running(pid: pid, port: internalPort))
-                    return
-                }
-                try? await Task.sleep(for: .milliseconds(150))
-            }
-
-            guard !Task.isCancelled,
-                  let self,
-                  self.processes[serverID] === managed,
-                  !managed.stoppingIntentionally,
-                  managed.process.isRunning else {
-                return
-            }
-
-            self.onLog?(serverID, LogEntry(stream: .system, message: "Timed out waiting for supergateway on port \(internalPort)."))
-            self.onStatusChange?(serverID, .failed("Timed out waiting for listener"))
-            self.stop(serverID: serverID)
-        }
+        onLog?(
+            server.id,
+            LogEntry(stream: .system, message: "Running (PID \(pid)) at \(server.endpointURL(port: bridgePort))")
+        )
+        onStatusChange?(server.id, .running(pid: pid))
     }
 
     func stop(serverID: UUID) {
@@ -219,7 +234,8 @@ final class MCPProcessManager {
         guard !managed.stoppingIntentionally else { return }
 
         managed.stoppingIntentionally = true
-        managed.readinessTask?.cancel()
+        failAllActiveWork(for: managed, error: .processExited)
+        try? managed.stdinPipe.fileHandleForWriting.close()
 
         onStatusChange?(serverID, .stopping)
         onLog?(serverID, LogEntry(stream: .system, message: "Stopping process (PID \(managed.process.processIdentifier))..."))
@@ -233,9 +249,9 @@ final class MCPProcessManager {
 
         for item in active {
             item.stoppingIntentionally = true
-            item.readinessTask?.cancel()
             item.killFallbackTask?.cancel()
-            detachReaders(item)
+            failAllActiveWork(for: item, error: .processExited)
+            detachPipes(item)
             Self.kill(tree: item.process.processIdentifier, signal: SIGTERM)
         }
 
@@ -249,7 +265,348 @@ final class MCPProcessManager {
         }
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Streamable HTTP ↔ stdio Bridge
+
+    func handlePost(serverID: UUID, body: Data, sessionID: String?) async throws -> MCPPostResult {
+        guard let managed = processes[serverID], managed.process.isRunning else {
+            throw MCPBridgeError.serverNotRunning
+        }
+
+        let parsed: Any
+        do {
+            parsed = try JSONSerialization.jsonObject(with: body)
+        } catch {
+            throw MCPBridgeError.invalidJSON(error.localizedDescription)
+        }
+
+        let messages: [[String: Any]]
+        let isBatch: Bool
+        if let single = parsed as? [String: Any] {
+            messages = [single]
+            isBatch = false
+        } else if let batch = parsed as? [[String: Any]], !batch.isEmpty {
+            messages = batch
+            isBatch = true
+        } else {
+            throw MCPBridgeError.invalidJSON("Expected a JSON-RPC object or non-empty array")
+        }
+
+        let containsInitialize = messages.contains { ($0["method"] as? String) == "initialize" }
+        let effectiveSessionID: String
+        let createdSession: Bool
+
+        if let sessionID, !sessionID.isEmpty {
+            guard managed.sessions.contains(sessionID) else {
+                throw MCPBridgeError.unknownSession
+            }
+            effectiveSessionID = sessionID
+            createdSession = false
+        } else if containsInitialize {
+            let newID = UUID().uuidString.lowercased()
+            managed.sessions.insert(newID)
+            effectiveSessionID = newID
+            createdSession = true
+        } else {
+            throw MCPBridgeError.missingSessionID
+        }
+
+        var requestEntries: [(index: Int, message: [String: Any])] = []
+        for (index, message) in messages.enumerated() {
+            if isJSONRPCRequest(message) {
+                requestEntries.append((index: index, message: message))
+            } else {
+                try writeJSONLine(message, to: managed)
+            }
+        }
+
+        if requestEntries.isEmpty {
+            return .accepted(sessionID: effectiveSessionID)
+        }
+
+        let generation = managed.generation
+        let preparedEntries: [(index: Int, prepared: PreparedRequest)]
+        do {
+            preparedEntries = try requestEntries.map { entry in
+                (entry.index, try prepareRequest(entry.message, on: managed))
+            }
+        } catch {
+            if createdSession {
+                managed.sessions.remove(effectiveSessionID)
+            }
+            throw error
+        }
+
+        do {
+            let orderedPayloads = try await executePreparedRequests(
+                preparedEntries,
+                serverID: serverID,
+                generation: generation,
+                sessionID: effectiveSessionID
+            )
+            return .responses(sessionID: effectiveSessionID, payloads: orderedPayloads, isBatch: isBatch)
+        } catch {
+            if createdSession {
+                managed.sessions.remove(effectiveSessionID)
+            }
+            throw error
+        }
+    }
+
+    private func executePreparedRequests(
+        _ preparedEntries: [(index: Int, prepared: PreparedRequest)],
+        serverID: UUID,
+        generation: UInt64,
+        sessionID: String
+    ) async throws -> [Data] {
+        if preparedEntries.count == 1, let single = preparedEntries.first {
+            let payload = try await awaitPreparedRequest(
+                single.prepared,
+                serverID: serverID,
+                generation: generation,
+                sessionID: sessionID
+            )
+            return [payload]
+        }
+
+        var responsesByIndex: [Int: Data] = [:]
+        try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+            for entry in preparedEntries {
+                let prepared = entry.prepared
+                let index = entry.index
+                group.addTask {
+                    let response = try await self.awaitPreparedRequest(
+                        prepared,
+                        serverID: serverID,
+                        generation: generation,
+                        sessionID: sessionID
+                    )
+                    return (index, response)
+                }
+            }
+            for try await (index, payload) in group {
+                responsesByIndex[index] = payload
+            }
+        }
+        return preparedEntries.compactMap { responsesByIndex[$0.index] }
+    }
+
+    func openEventStream(serverID: UUID, sessionID: String?) throws -> (sessionID: String, stream: AsyncStream<Data>) {
+        guard let managed = processes[serverID], managed.process.isRunning else {
+            throw MCPBridgeError.serverNotRunning
+        }
+        guard let sessionID, !sessionID.isEmpty else {
+            throw MCPBridgeError.missingSessionID
+        }
+        guard managed.sessions.contains(sessionID) else {
+            throw MCPBridgeError.unknownSession
+        }
+
+        let streamID = UUID()
+        let generation = managed.generation
+        let stream = AsyncStream<Data> { continuation in
+            managed.sseStreams[streamID] = (sessionID: sessionID, continuation: continuation)
+            continuation.onTermination = { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          let current = self.processes[serverID],
+                          current.generation == generation else {
+                        return
+                    }
+                    current.sseStreams.removeValue(forKey: streamID)
+                }
+            }
+        }
+        return (sessionID, stream)
+    }
+
+    func deleteSession(serverID: UUID, sessionID: String?) throws {
+        guard let managed = processes[serverID], managed.process.isRunning else {
+            throw MCPBridgeError.serverNotRunning
+        }
+        guard let sessionID, !sessionID.isEmpty else {
+            throw MCPBridgeError.missingSessionID
+        }
+        guard managed.sessions.remove(sessionID) != nil else {
+            throw MCPBridgeError.unknownSession
+        }
+
+        let matchingStreams = managed.sseStreams.filter { $0.value.sessionID == sessionID }.map(\.key)
+        for streamID in matchingStreams {
+            managed.sseStreams.removeValue(forKey: streamID)?.continuation.finish()
+        }
+
+        let matchingRequests = managed.pendingRequests.filter { $0.value.sessionID == sessionID }.map(\.key)
+        for requestID in matchingRequests {
+            if let pending = managed.pendingRequests.removeValue(forKey: requestID) {
+                pending.timeoutTask?.cancel()
+                pending.continuation.resume(throwing: MCPBridgeError.unknownSession)
+            }
+        }
+    }
+
+    // MARK: - JSON-RPC Helpers
+
+    private struct PreparedRequest: Sendable {
+        let internalID: Int64
+        let originalID: JSONRPCID
+        let lineData: Data
+    }
+
+    private func isJSONRPCRequest(_ message: [String: Any]) -> Bool {
+        guard message["method"] is String,
+              let rawID = message["id"],
+              JSONRPCID(raw: rawID) != nil else {
+            return false
+        }
+        return true
+    }
+
+    private func prepareRequest(_ message: [String: Any], on managed: ManagedProcess) throws -> PreparedRequest {
+        guard let rawID = message["id"],
+              let originalID = JSONRPCID(raw: rawID) else {
+            throw MCPBridgeError.invalidJSON("Invalid or missing request id")
+        }
+        let internalID = managed.nextRequestID
+        managed.nextRequestID += 1
+
+        var rewritten = message
+        rewritten["id"] = internalID
+        let lineData = try serializeJSONLine(rewritten)
+        return PreparedRequest(internalID: internalID, originalID: originalID, lineData: lineData)
+    }
+
+    private func awaitPreparedRequest(
+        _ prepared: PreparedRequest,
+        serverID: UUID,
+        generation: UInt64,
+        sessionID: String
+    ) async throws -> Data {
+        let internalID = prepared.internalID
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard let managed = processes[serverID],
+                      managed.generation == generation,
+                      managed.process.isRunning else {
+                    continuation.resume(throwing: MCPBridgeError.processExited)
+                    return
+                }
+
+                let pending = PendingRequest(
+                    sessionID: sessionID,
+                    originalID: prepared.originalID,
+                    continuation: continuation
+                )
+                managed.pendingRequests[internalID] = pending
+
+                do {
+                    try managed.stdinPipe.fileHandleForWriting.write(contentsOf: prepared.lineData)
+                } catch {
+                    managed.pendingRequests.removeValue(forKey: internalID)
+                    continuation.resume(throwing: MCPBridgeError.writeFailed(error.localizedDescription))
+                    return
+                }
+
+                pending.timeoutTask = Task { [weak self] in
+                    try? await Task.sleep(for: Self.requestTimeout)
+                    guard !Task.isCancelled,
+                          let self,
+                          let current = self.processes[serverID],
+                          current.generation == generation,
+                          let expired = current.pendingRequests.removeValue(forKey: internalID) else {
+                        return
+                    }
+                    expired.continuation.resume(throwing: MCPBridgeError.timeout)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let current = self.processes[serverID],
+                      current.generation == generation,
+                      let cancelled = current.pendingRequests.removeValue(forKey: internalID) else {
+                    return
+                }
+                cancelled.timeoutTask?.cancel()
+                cancelled.continuation.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    private func writeJSONLine(_ message: [String: Any], to managed: ManagedProcess) throws {
+        let data = try serializeJSONLine(message)
+        do {
+            try managed.stdinPipe.fileHandleForWriting.write(contentsOf: data)
+        } catch {
+            throw MCPBridgeError.writeFailed(error.localizedDescription)
+        }
+    }
+
+    private func serializeJSONLine(_ object: [String: Any]) throws -> Data {
+        var data: Data
+        do {
+            data = try JSONSerialization.data(withJSONObject: object)
+        } catch {
+            throw MCPBridgeError.invalidJSON(error.localizedDescription)
+        }
+        data.append(0x0A)
+        return data
+    }
+
+    private func handleStdoutLine(_ line: String, managed: ManagedProcess) {
+        let lineData = Data(line.utf8)
+        guard let parsed = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+            onLog?(managed.serverID, LogEntry(stream: .stdout, message: line))
+            return
+        }
+
+        // JSON-RPC response: has an id and no method.
+        if parsed["method"] == nil,
+           let rawID = parsed["id"],
+           !(rawID is NSNull),
+           let internalID = (rawID as? NSNumber)?.int64Value,
+           let pending = managed.pendingRequests.removeValue(forKey: internalID) {
+            pending.timeoutTask?.cancel()
+            var restored = parsed
+            restored["id"] = pending.originalID.jsonValue
+            do {
+                let responseData = try JSONSerialization.data(withJSONObject: restored)
+                pending.continuation.resume(returning: responseData)
+            } catch {
+                pending.continuation.resume(throwing: MCPBridgeError.invalidJSON(error.localizedDescription))
+            }
+            return
+        }
+
+        // Server-initiated notification or request: broadcast to open SSE streams.
+        if parsed["method"] is String {
+            for entry in managed.sseStreams.values {
+                entry.continuation.yield(lineData)
+            }
+            return
+        }
+
+        onLog?(managed.serverID, LogEntry(stream: .stdout, message: line))
+    }
+
+    private func failAllActiveWork(for managed: ManagedProcess, error: MCPBridgeError) {
+        let pending = Array(managed.pendingRequests.values)
+        managed.pendingRequests.removeAll()
+        for entry in pending {
+            entry.timeoutTask?.cancel()
+            entry.continuation.resume(throwing: error)
+        }
+
+        let streams = Array(managed.sseStreams.values)
+        managed.sseStreams.removeAll()
+        for entry in streams {
+            entry.continuation.finish()
+        }
+
+        managed.sessions.removeAll()
+    }
+
+    // MARK: - Private Process Helpers
 
     private func nextGeneration(for serverID: UUID) -> UInt64 {
         let next = (generations[serverID] ?? 0) + 1
@@ -279,11 +636,11 @@ final class MCPProcessManager {
             return
         }
 
-        managed.readinessTask?.cancel()
         managed.killFallbackTask?.cancel()
-        detachReaders(managed)
+        detachPipes(managed)
         flushRemainder(managed: managed, stream: .stdout)
         flushRemainder(managed: managed, stream: .stderr)
+        failAllActiveWork(for: managed, error: .processExited)
         processes.removeValue(forKey: serverID)
 
         if managed.stoppingIntentionally {
@@ -300,9 +657,10 @@ final class MCPProcessManager {
         }
     }
 
-    private func detachReaders(_ managed: ManagedProcess) {
+    private func detachPipes(_ managed: ManagedProcess) {
         managed.stdoutPipe.fileHandleForReading.readabilityHandler = nil
         managed.stderrPipe.fileHandleForReading.readabilityHandler = nil
+        try? managed.stdinPipe.fileHandleForWriting.close()
     }
 
     private func attachLineReader(
@@ -342,16 +700,16 @@ final class MCPProcessManager {
         switch stream {
         case .stdout:
             managed.stdoutBuffer.append(chunk)
-            emitCompletedLines(from: &managed.stdoutBuffer, serverID: serverID, stream: .stdout)
+            emitCompletedLines(from: &managed.stdoutBuffer, managed: managed, stream: .stdout)
         case .stderr:
             managed.stderrBuffer.append(chunk)
-            emitCompletedLines(from: &managed.stderrBuffer, serverID: serverID, stream: .stderr)
+            emitCompletedLines(from: &managed.stderrBuffer, managed: managed, stream: .stderr)
         case .system:
             break
         }
     }
 
-    private func emitCompletedLines(from buffer: inout Data, serverID: UUID, stream: LogEntry.Stream) {
+    private func emitCompletedLines(from buffer: inout Data, managed: ManagedProcess, stream: LogEntry.Stream) {
         while let newlineRange = buffer.range(of: Data([0x0A])) {
             let lineData = buffer.subdata(in: 0..<newlineRange.lowerBound)
             buffer.removeSubrange(0..<newlineRange.upperBound)
@@ -359,8 +717,11 @@ final class MCPProcessManager {
             if line.hasSuffix("\r") {
                 line.removeLast()
             }
-            if !line.isEmpty {
-                onLog?(serverID, LogEntry(stream: stream, message: line))
+            guard !line.isEmpty else { continue }
+            if stream == .stdout {
+                handleStdoutLine(line, managed: managed)
+            } else {
+                onLog?(managed.serverID, LogEntry(stream: stream, message: line))
             }
         }
     }
@@ -380,7 +741,10 @@ final class MCPProcessManager {
         guard !remainder.isEmpty else { return }
         let trailing = String(decoding: remainder, as: UTF8.self)
             .trimmingCharacters(in: .newlines)
-        if !trailing.isEmpty {
+        guard !trailing.isEmpty else { return }
+        if stream == .stdout {
+            handleStdoutLine(trailing, managed: managed)
+        } else {
             onLog?(managed.serverID, LogEntry(stream: stream, message: trailing))
         }
     }
@@ -388,7 +752,6 @@ final class MCPProcessManager {
     private static func kill(tree rootPID: pid_t, signal: Int32) {
         guard rootPID > 0 else { return }
         let descendants = collectDescendantPIDs(of: rootPID)
-        // Signal leaves first, then parent.
         for pid in descendants.reversed() {
             Darwin.kill(pid, signal)
         }

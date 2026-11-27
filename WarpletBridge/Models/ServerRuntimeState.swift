@@ -4,7 +4,7 @@ import Foundation
 enum ServerStatus: Equatable, Sendable {
     case stopped
     case starting
-    case running(pid: Int32, port: Int)
+    case running(pid: Int32)
     case stopping
     case failed(String)
 
@@ -20,11 +20,6 @@ enum ServerStatus: Equatable, Sendable {
     var isRunning: Bool {
         if case .running = self { return true }
         return false
-    }
-
-    var internalPort: Int? {
-        if case .running(_, let port) = self { return port }
-        return nil
     }
 
     var apiStatusString: String {
