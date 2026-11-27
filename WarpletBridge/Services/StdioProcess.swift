@@ -195,10 +195,12 @@ final class StdioProcess: @unchecked Sendable {
             throw SpawnError.pipeCreationFailed(err)
         }
 
-        // Prevent child process from inheriting the parent-side pipe ends.
-        _ = fcntl(inPipe[1], F_SETFD, FD_CLOEXEC)
-        _ = fcntl(outPipe[0], F_SETFD, FD_CLOEXEC)
-        _ = fcntl(errPipe[0], F_SETFD, FD_CLOEXEC)
+        // Prevent any child process (including concurrent spawns) from inheriting pipe ends.
+        // `posix_spawn_file_actions_adddup2` duplicates `inPipe[0]`/`outPipe[1]`/`errPipe[1]`
+        // onto fds 0/1/2 in the child with `FD_CLOEXEC` cleared.
+        for fd in inPipe + outPipe + errPipe {
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        }
 
         var fileActions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&fileActions)
@@ -222,8 +224,9 @@ final class StdioProcess: @unchecked Sendable {
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
 
-        // Place child in its own process group (pgroup = 0 -> pgid == child pid).
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP))
+        // Place child in its own process group (pgroup = 0 -> pgid == child pid) and close all
+        // file descriptors except fds 0/1/2 configured above (eliminating concurrent pipe/socket leaks).
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
         posix_spawnattr_setpgroup(&attr, 0)
 
         let argvStrings = [executablePath] + arguments
