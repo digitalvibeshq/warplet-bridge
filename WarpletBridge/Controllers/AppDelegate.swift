@@ -1,4 +1,5 @@
 import AppKit
+import Sparkle
 import SwiftUI
 
 /// AppKit composition root owning the stores, menubar status item, popover, and main window.
@@ -12,6 +13,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var window: NSWindow?
     private var mainViewController: MainViewController?
     private var signalSources: [DispatchSourceSignal] = []
+    private let updaterController = SPUStandardUpdaterController(
+        startingUpdater: true,
+        updaterDelegate: nil,
+        userDriverDelegate: nil
+    )
 
     override init() {
         let configFile = ServerConfigFile()
@@ -42,7 +48,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenu.make()
         installTerminationSignalHandlers()
-        setupStatusItem()
+        bridgeStore.onPresentationModeChange = { [weak self] mode in
+            self?.applyPresentationMode(mode, preserveWindowFocus: true)
+        }
+        applyPresentationMode(bridgeStore.presentationMode, preserveWindowFocus: false)
         setupMainWindow()
         bridgeStore.start()
         serversStore.startAutoStartServers(bridgePort: bridgeStore.port)
@@ -77,6 +86,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         return true
     }
 
+    // MARK: - Presentation Mode (Dock / Menubar)
+
+    private func applyPresentationMode(_ mode: AppPresentationMode, preserveWindowFocus: Bool) {
+        if mode.showsMenuBarItem {
+            if statusItem == nil {
+                setupStatusItem()
+            }
+        } else {
+            teardownStatusItem()
+        }
+
+        let targetPolicy: NSApplication.ActivationPolicy = mode.showsDockIcon ? .regular : .accessory
+        if NSApp.activationPolicy() != targetPolicy {
+            NSApp.setActivationPolicy(targetPolicy)
+        }
+
+        if preserveWindowFocus {
+            // Changing activation policy can deactivate the app; keep the window/Settings sheet frontmost.
+            NSRunningApplication.current.activate(options: [.activateAllWindows])
+            NSApp.activate()
+            window?.orderFrontRegardless()
+        }
+    }
+
     // MARK: - Menubar Status Item & Popover
 
     private func setupStatusItem() {
@@ -94,6 +127,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             button.toolTip = "Warplet Bridge"
         }
         statusItem = item
+    }
+
+    private func teardownStatusItem() {
+        closeStatusPopover()
+        statusPopover = nil
+        if let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+        }
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
@@ -213,6 +255,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        let updatesItem = NSMenuItem(title: "Check for Updates...", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
+        updatesItem.target = self
+        menu.addItem(updatesItem)
+
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "Quit Warplet Bridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -279,5 +325,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     @objc func openSettings(_ sender: Any?) {
         showMainWindow()
         mainViewController?.presentSettingsSheet()
+    }
+
+    @objc func checkForUpdates(_ sender: Any?) {
+        updaterController.checkForUpdates(sender)
     }
 }

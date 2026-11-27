@@ -73,6 +73,21 @@ enum MCPConfigSource: String, CaseIterable, Hashable, Sendable {
     case codex
 }
 
+/// Controls where Warplet Bridge appears in macOS (Dock, Menu Bar, or both).
+enum AppPresentationMode: String, CaseIterable, Codable, Hashable, Sendable {
+    case both
+    case dock
+    case menuBar
+
+    var showsDockIcon: Bool {
+        self == .both || self == .dock
+    }
+
+    var showsMenuBarItem: Bool {
+        self == .both || self == .menuBar
+    }
+}
+
 /// A single timestamped log line captured from a managed server process or bridge lifecycle event.
 struct LogEntry: Identifiable, Hashable, Sendable {
     enum Stream: String, Sendable {

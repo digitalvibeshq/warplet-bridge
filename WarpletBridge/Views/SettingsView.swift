@@ -36,6 +36,18 @@ struct SettingsView: View {
 
             Form {
                 Section("General") {
+                    Picker(
+                        "Show In",
+                        selection: Binding(
+                            get: { bridgeStore.presentationMode },
+                            set: { bridgeStore.setPresentationMode($0) }
+                        )
+                    ) {
+                        ForEach(AppPresentationMode.allCases, id: \.self) { mode in
+                            Text(mode.displayLabel).tag(mode)
+                        }
+                    }
+
                     Toggle(
                         "Start on Launch",
                         isOn: Binding(
@@ -170,7 +182,7 @@ struct SettingsView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 520, height: 470)
+        .frame(width: 520, height: 520)
         .onAppear {
             portText = String(bridgeStore.port)
         }

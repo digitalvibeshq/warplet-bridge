@@ -1,33 +1,48 @@
 import Foundation
 import Observation
 
-/// `@Observable @MainActor` store owning bridge port, bearer token, HTTP server status, and Launch at Login.
+/// `@Observable @MainActor` store owning bridge port, bearer token, HTTP server status, Launch at Login, and presentation mode.
 @MainActor
 @Observable
 final class BridgeStore {
+    private static let presentationModeDefaultsKey = "WarpletBridge.presentationMode"
+
     private(set) var port: Int
     private(set) var bearerToken: String
     private(set) var bridgeStatus: BridgeServerStatus = .stopped
     private(set) var keychainError: BridgeKeychainError?
     private(set) var launchAtLoginError: String?
+    private(set) var presentationMode: AppPresentationMode
 
     private var launchAtLoginRevision = 0
+
+    @ObservationIgnored var onPresentationModeChange: ((AppPresentationMode) -> Void)?
 
     @ObservationIgnored private let keychain: BridgeKeychain
     @ObservationIgnored private let launchAtLogin: LaunchAtLoginService
     @ObservationIgnored private let servers: ServersStore
     @ObservationIgnored private let httpServer: BridgeHTTPServer
+    @ObservationIgnored private let userDefaults: UserDefaults
 
     init(
         keychain: BridgeKeychain,
         launchAtLogin: LaunchAtLoginService,
         servers: ServersStore,
-        httpServer: BridgeHTTPServer
+        httpServer: BridgeHTTPServer,
+        userDefaults: UserDefaults = .standard
     ) {
         self.keychain = keychain
         self.launchAtLogin = launchAtLogin
         self.servers = servers
         self.httpServer = httpServer
+        self.userDefaults = userDefaults
+
+        if let rawMode = userDefaults.string(forKey: Self.presentationModeDefaultsKey),
+           let savedMode = AppPresentationMode(rawValue: rawMode) {
+            self.presentationMode = savedMode
+        } else {
+            self.presentationMode = .both
+        }
 
         var firstKeychainError: BridgeKeychainError?
 
@@ -92,6 +107,13 @@ final class BridgeStore {
             launchAtLoginError = error.localizedDescription
         }
         launchAtLoginRevision += 1
+    }
+
+    func setPresentationMode(_ mode: AppPresentationMode) {
+        guard mode != presentationMode else { return }
+        presentationMode = mode
+        userDefaults.set(mode.rawValue, forKey: Self.presentationModeDefaultsKey)
+        onPresentationModeChange?(mode)
     }
 
     // MARK: - HTTP Server & Credentials

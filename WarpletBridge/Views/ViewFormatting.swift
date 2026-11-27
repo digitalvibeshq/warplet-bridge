@@ -145,3 +145,13 @@ extension MCPConfigSource {
         }
     }
 }
+
+extension AppPresentationMode {
+    var displayLabel: String {
+        switch self {
+        case .both: "Dock & Menu Bar"
+        case .dock: "Dock"
+        case .menuBar: "Menu Bar"
+        }
+    }
+}
