@@ -26,14 +26,72 @@ struct MCPServerConfig: Identifiable, Codable, Hashable, Sendable {
     var slug: String
     /// Human-readable name displayed in the sidebar and `/servers` manifest.
     var name: String
-    /// Full stdio command launched directly by the bridge, e.g. `npx -y foobar` or `/usr/bin/safaridriver --mcp`.
+    /// Executable name or path launched by the bridge, e.g. `npx` or `/usr/bin/safaridriver`.
     var command: String
+    /// Arguments passed directly to `command` without shell re-parsing.
+    var args: [String] = []
     /// Additional environment variables injected into the launched process.
     var environment: [String: String] = [:]
     /// Optional working directory for the launched process.
     var workingDirectory: String? = nil
     /// Whether this server starts automatically when Warplet Bridge launches.
-    var autoStart: Bool = false
+    var autoStart: Bool = true
+
+    init(
+        id: UUID = UUID(),
+        slug: String,
+        name: String,
+        command: String,
+        args: [String] = [],
+        environment: [String: String] = [:],
+        workingDirectory: String? = nil,
+        autoStart: Bool = true
+    ) {
+        self.id = id
+        self.slug = slug
+        self.name = name
+        self.command = command
+        self.args = args
+        self.environment = environment
+        self.workingDirectory = workingDirectory
+        self.autoStart = autoStart
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, slug, name, command, args, environment, workingDirectory, autoStart
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.slug = try container.decode(String.self, forKey: .slug)
+        self.name = try container.decode(String.self, forKey: .name)
+        let rawCommand = try container.decode(String.self, forKey: .command)
+        let decodedArgs = try container.decodeIfPresent([String].self, forKey: .args)
+        self.environment = try container.decodeIfPresent([String: String].self, forKey: .environment) ?? [:]
+        self.workingDirectory = try container.decodeIfPresent(String.self, forKey: .workingDirectory)
+        self.autoStart = try container.decodeIfPresent(Bool.self, forKey: .autoStart) ?? true
+
+        if let decodedArgs {
+            self.command = rawCommand
+            self.args = decodedArgs
+        } else {
+            // Migrate legacy single-string shell commands into command + args.
+            let tokens = MCPServerInputParser.tokenizeCommandLine(rawCommand)
+            if let first = tokens.first {
+                self.command = first
+                self.args = Array(tokens.dropFirst())
+            } else {
+                self.command = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.args = []
+            }
+        }
+    }
+
+    /// Shell-quoted command line representation for display and editing.
+    var commandLineDisplay: String {
+        MCPServerInputParser.formatCommandLine(command: command, args: args)
+    }
 
     /// Relative path where this server is exposed on the local bridge HTTP server.
     var endpointPath: String {

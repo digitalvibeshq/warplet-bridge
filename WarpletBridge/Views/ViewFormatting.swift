@@ -91,3 +91,57 @@ extension BridgeKeychainError {
         }
     }
 }
+
+extension ExecutableLookup {
+    var statusMessage: String {
+        switch self {
+        case .found(let path):
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            return "\(name) found at \(path)"
+        case .notFound(let command):
+            switch command.lowercased() {
+            case "uvx", "uv":
+                return "\(command) not found, install uv"
+            case "npx", "node", "npm":
+                return "\(command) not found, install Node.js"
+            case "bunx", "bun":
+                return "\(command) not found, install Bun"
+            case "python", "python3":
+                return "\(command) not found, install Python"
+            case "deno":
+                return "\(command) not found, install Deno"
+            default:
+                return "\(command) not found on PATH"
+            }
+        }
+    }
+
+    var isFound: Bool {
+        if case .found = self { return true }
+        return false
+    }
+}
+
+extension MCPConfigSource {
+    var displayName: String {
+        switch self {
+        case .claudeDesktop: "Claude Desktop"
+        case .cursor: "Cursor"
+        case .vsCode: "VS Code"
+        case .claudeCode: "Claude Code"
+        case .gemini: "Gemini / Antigravity"
+        case .codex: "Codex"
+        }
+    }
+
+    var shortPath: String {
+        switch self {
+        case .claudeDesktop: "~/Library/Application Support/Claude/claude_desktop_config.json"
+        case .cursor: "~/.cursor/mcp.json"
+        case .vsCode: "~/Library/Application Support/Code/User/mcp.json"
+        case .claudeCode: "~/.claude.json"
+        case .gemini: "~/.gemini"
+        case .codex: "~/.codex/config.toml"
+        }
+    }
+}

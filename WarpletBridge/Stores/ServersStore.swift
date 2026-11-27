@@ -15,10 +15,16 @@ final class ServersStore {
 
     @ObservationIgnored private let configFile: ServerConfigFile
     @ObservationIgnored private let processManager: MCPProcessManager
+    @ObservationIgnored private let configImporter: MCPConfigImporter
 
-    init(configFile: ServerConfigFile, processManager: MCPProcessManager) {
+    init(
+        configFile: ServerConfigFile,
+        processManager: MCPProcessManager,
+        configImporter: MCPConfigImporter
+    ) {
         self.configFile = configFile
         self.processManager = processManager
+        self.configImporter = configImporter
 
         let loadedServers = configFile.loadServers()
         self.servers = loadedServers
@@ -72,6 +78,44 @@ final class ServersStore {
         processManager.stopAllSynchronously()
     }
 
+    // MARK: - Runtime Check & Import
+
+    func resolveExecutable(_ command: String) async -> ExecutableLookup {
+        await processManager.resolveExecutable(command)
+    }
+
+    func discoverImportableServers() async -> [DiscoveredMCPServer] {
+        await configImporter.discoverAll()
+    }
+
+    func importServers(_ parsedServers: [ParsedMCPServer]) {
+        guard !parsedServers.isEmpty else { return }
+        var firstAddedID: UUID?
+
+        for parsed in parsedServers {
+            let slug = uniqueSlug(for: parsed.slug.isEmpty ? parsed.name : parsed.slug)
+            let config = MCPServerConfig(
+                id: UUID(),
+                slug: slug,
+                name: parsed.name.isEmpty ? slug : parsed.name,
+                command: parsed.command,
+                args: parsed.args,
+                environment: parsed.environment,
+                workingDirectory: parsed.workingDirectory,
+                autoStart: true
+            )
+            servers.append(config)
+            if firstAddedID == nil {
+                firstAddedID = config.id
+            }
+        }
+
+        if let firstAddedID {
+            selectedServerID = firstAddedID
+        }
+        persistServers()
+    }
+
     // MARK: - CRUD
 
     func addServer(_ config: MCPServerConfig) {
@@ -96,6 +140,7 @@ final class ServersStore {
         persistServers()
 
         let runtimeChanged = previous.command != normalized.command
+            || previous.args != normalized.args
             || previous.environment != normalized.environment
             || previous.workingDirectory != normalized.workingDirectory
 

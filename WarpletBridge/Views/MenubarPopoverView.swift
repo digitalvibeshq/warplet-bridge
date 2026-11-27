@@ -32,7 +32,7 @@ struct MenubarPopoverView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Warplet Bridge")
                     .font(.subheadline.weight(.semibold))
-                Text("\(BridgeURL.host):\(bridgeStore.port)")
+                Text(verbatim: "\(BridgeURL.host):\(bridgeStore.port)")
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
             }

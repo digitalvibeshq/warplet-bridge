@@ -122,6 +122,10 @@ final class MCPProcessManager {
         _ = await shell.environment()
     }
 
+    func resolveExecutable(_ command: String) async -> ExecutableLookup {
+        await shell.resolveExecutable(command)
+    }
+
     // MARK: - Process Lifecycle
 
     func start(server: MCPServerConfig, bridgePort: Int) async {
@@ -150,9 +154,21 @@ final class MCPProcessManager {
             environment[key] = value
         }
 
+        let lookup = await shell.resolveExecutable(trimmedCommand, extraPATH: environment["PATH"])
+        guard generations[server.id] == generation else { return }
+
+        guard case .found(let resolvedExecutable) = lookup else {
+            onLog?(
+                server.id,
+                LogEntry(stream: .system, message: "Executable '\(trimmedCommand)' was not found on PATH.")
+            )
+            onStatusChange?(server.id, .failed("\(trimmedCommand) not found"))
+            return
+        }
+
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", trimmedCommand]
+        process.executableURL = URL(fileURLWithPath: resolvedExecutable)
+        process.arguments = server.args
         process.environment = environment
 
         if let cwd = server.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !cwd.isEmpty {
@@ -180,7 +196,7 @@ final class MCPProcessManager {
             stderrPipe: stderrPipe
         )
 
-        onLog?(server.id, LogEntry(stream: .system, message: "Starting: \(trimmedCommand)"))
+        onLog?(server.id, LogEntry(stream: .system, message: "Starting: \(server.commandLineDisplay)"))
 
         attachLineReader(handle: stdoutPipe.fileHandleForReading, serverID: server.id, generation: generation, stream: .stdout)
         attachLineReader(handle: stderrPipe.fileHandleForReading, serverID: server.id, generation: generation, stream: .stderr)

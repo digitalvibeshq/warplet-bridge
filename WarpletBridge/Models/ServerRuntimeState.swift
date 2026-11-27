@@ -57,6 +57,22 @@ enum BridgeKeychainError: Error, Equatable, Sendable {
     case invalidEncoding
 }
 
+/// Result of resolving a server executable against the user's shell PATH.
+enum ExecutableLookup: Equatable, Sendable {
+    case found(path: String)
+    case notFound(command: String)
+}
+
+/// Known local MCP client configuration files supported for one-click import.
+enum MCPConfigSource: String, CaseIterable, Hashable, Sendable {
+    case claudeDesktop
+    case cursor
+    case vsCode
+    case claudeCode
+    case gemini
+    case codex
+}
+
 /// A single timestamped log line captured from a managed server process or bridge lifecycle event.
 struct LogEntry: Identifiable, Hashable, Sendable {
     enum Stream: String, Sendable {

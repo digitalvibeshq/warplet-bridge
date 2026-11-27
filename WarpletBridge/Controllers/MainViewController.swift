@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// Main AppKit split view controller hosting the sidebar and log detail SwiftUI leaves
-/// and presenting AppKit sheets for adding/editing servers and configuring bridge settings.
+/// and presenting AppKit sheets for adding/editing/importing servers and configuring bridge settings.
 @MainActor
 final class MainViewController: NSSplitViewController {
     private let serversStore: ServersStore
@@ -26,6 +26,7 @@ final class MainViewController: NSSplitViewController {
 
         let sidebarRoot = ServerSidebarView(
             onAddServer: { [weak self] in self?.presentAddServerSheet() },
+            onImportServers: { [weak self] in self?.presentImportServersSheet() },
             onEditServer: { [weak self] server in self?.presentEditServerSheet(server) },
             onDeleteServer: { [weak self] server in self?.confirmDeleteServer(server) },
             onOpenSettings: { [weak self] in self?.presentSettingsSheet() }
@@ -41,6 +42,7 @@ final class MainViewController: NSSplitViewController {
 
         let detailRoot = ServerLogView(
             onAddServer: { [weak self] in self?.presentAddServerSheet() },
+            onImportServers: { [weak self] in self?.presentImportServersSheet() },
             onEditServer: { [weak self] server in self?.presentEditServerSheet(server) }
         )
         .environment(serversStore)
@@ -62,6 +64,30 @@ final class MainViewController: NSSplitViewController {
 
     func presentEditServerSheet(_ server: MCPServerConfig) {
         presentEditorSheet(existingServer: server)
+    }
+
+    func presentImportServersSheet() {
+        guard let parentWindow = view.window else { return }
+
+        let sheetWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 420),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+
+        let importView = ImportServersView(
+            onDismiss: { [weak parentWindow, weak sheetWindow] in
+                guard let parentWindow, let sheetWindow else { return }
+                parentWindow.endSheet(sheetWindow)
+            }
+        )
+        .environment(serversStore)
+
+        let hostingController = NSHostingController(rootView: importView)
+        hostingController.sizingOptions = .preferredContentSize
+        sheetWindow.contentViewController = hostingController
+        parentWindow.beginSheet(sheetWindow)
     }
 
     func presentSettingsSheet() {
@@ -111,7 +137,7 @@ final class MainViewController: NSSplitViewController {
         guard let parentWindow = view.window else { return }
 
         let sheetWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 470),
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: existingServer == nil ? 455 : 340),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -127,7 +153,9 @@ final class MainViewController: NSSplitViewController {
         .environment(serversStore)
         .environment(bridgeStore)
 
-        sheetWindow.contentViewController = NSHostingController(rootView: editorView)
+        let hostingController = NSHostingController(rootView: editorView)
+        hostingController.sizingOptions = .preferredContentSize
+        sheetWindow.contentViewController = hostingController
         parentWindow.beginSheet(sheetWindow)
     }
 }

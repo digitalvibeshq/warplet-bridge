@@ -6,6 +6,7 @@ struct ServerLogView: View {
     @Environment(BridgeStore.self) private var bridgeStore
 
     let onAddServer: () -> Void
+    let onImportServers: () -> Void
     let onEditServer: (MCPServerConfig) -> Void
 
     @State private var searchText = ""
@@ -51,7 +52,7 @@ struct ServerLogView: View {
                             .font(.title3.weight(.semibold))
                         statusBadge(status)
                     }
-                    Text(server.command)
+                    Text(server.commandLineDisplay)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -121,7 +122,7 @@ struct ServerLogView: View {
                         .lineLimit(1)
                 } else if case .running(let pid) = status {
                     Spacer()
-                    Text("PID \(pid)")
+                    Text(verbatim: "PID \(pid)")
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                 }
@@ -239,19 +240,8 @@ struct ServerLogView: View {
             HStack(spacing: 10) {
                 Button("Add MCP Server", action: onAddServer)
                     .buttonStyle(.borderedProminent)
-                if !serversStore.servers.contains(where: { $0.slug == "safaridriver" }) {
-                    Button("Add Safari Driver Test") {
-                        serversStore.addServer(
-                            MCPServerConfig(
-                                id: UUID(),
-                                slug: "safaridriver",
-                                name: "Safari Driver",
-                                command: "/usr/bin/safaridriver --mcp"
-                            )
-                        )
-                    }
+                Button("Import from Claude / Cursor...", action: onImportServers)
                     .buttonStyle(.bordered)
-                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

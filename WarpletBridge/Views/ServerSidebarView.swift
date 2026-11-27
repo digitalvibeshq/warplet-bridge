@@ -6,6 +6,7 @@ struct ServerSidebarView: View {
     @Environment(BridgeStore.self) private var bridgeStore
 
     let onAddServer: () -> Void
+    let onImportServers: () -> Void
     let onEditServer: (MCPServerConfig) -> Void
     let onDeleteServer: (MCPServerConfig) -> Void
     let onOpenSettings: () -> Void
@@ -59,6 +60,9 @@ struct ServerSidebarView: View {
                 .padding(.horizontal, 16)
             Button("Add Server", action: onAddServer)
                 .controlSize(.small)
+            Button("Import from Claude / Cursor...", action: onImportServers)
+                .buttonStyle(.link)
+                .controlSize(.small)
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -101,7 +105,7 @@ struct ServerSidebarView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(bridgeStore.bridgeStatus.sidebarTitle)
                     .font(.caption.weight(.medium))
-                Text("\(BridgeURL.host):\(bridgeStore.port)")
+                Text(verbatim: "\(BridgeURL.host):\(bridgeStore.port)")
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
             }

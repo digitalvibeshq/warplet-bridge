@@ -17,7 +17,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let configFile = ServerConfigFile()
         let shell = ShellEnvironment()
         let processManager = MCPProcessManager(shell: shell)
-        let serversStore = ServersStore(configFile: configFile, processManager: processManager)
+        let configImporter = MCPConfigImporter()
+        let serversStore = ServersStore(
+            configFile: configFile,
+            processManager: processManager,
+            configImporter: configImporter
+        )
 
         let keychain = BridgeKeychain()
         let launchAtLogin = LaunchAtLoginService()
@@ -264,6 +269,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     @objc func openNewServer(_ sender: Any?) {
         showMainWindow()
         mainViewController?.presentAddServerSheet()
+    }
+
+    @objc func openImportServers(_ sender: Any?) {
+        showMainWindow()
+        mainViewController?.presentImportServersSheet()
     }
 
     @objc func openSettings(_ sender: Any?) {

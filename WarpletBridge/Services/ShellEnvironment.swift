@@ -16,6 +16,50 @@ actor ShellEnvironment {
         return hydrated
     }
 
+    /// Resolves `command` to an executable file path using the hydrated login shell `PATH`.
+    func resolveExecutable(_ command: String, extraPATH: String? = nil) async -> ExecutableLookup {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .notFound(command: "")
+        }
+
+        let env = await environment()
+        let pathValue = extraPATH ?? env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+
+        return await Task.detached(priority: .userInitiated) {
+            Self.findExecutable(trimmed, pathValue: pathValue)
+        }.value
+    }
+
+    private static func findExecutable(_ command: String, pathValue: String) -> ExecutableLookup {
+        let fileManager = FileManager.default
+
+        if command.contains("/") {
+            let expanded = (command as NSString).expandingTildeInPath
+            var isDirectory: ObjCBool = false
+            if fileManager.fileExists(atPath: expanded, isDirectory: &isDirectory),
+               !isDirectory.boolValue,
+               fileManager.isExecutableFile(atPath: expanded) {
+                return .found(path: expanded)
+            }
+            return .notFound(command: command)
+        }
+
+        for dir in pathValue.split(separator: ":") {
+            let dirPath = String(dir)
+            guard !dirPath.isEmpty else { continue }
+            let candidate = (dirPath as NSString).appendingPathComponent(command)
+            var isDirectory: ObjCBool = false
+            if fileManager.fileExists(atPath: candidate, isDirectory: &isDirectory),
+               !isDirectory.boolValue,
+               fileManager.isExecutableFile(atPath: candidate) {
+                return .found(path: candidate)
+            }
+        }
+
+        return .notFound(command: command)
+    }
+
     private static func loadLoginShellEnvironment() -> [String: String] {
         let fallback = ProcessInfo.processInfo.environment
         let extraPaths = [
