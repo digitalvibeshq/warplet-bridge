@@ -1,11 +1,14 @@
 import AppKit
+import SwiftUI
 
-/// AppKit composition root owning the stores, menubar status item, and main window.
+/// AppKit composition root owning the stores, menubar status item, popover, and main window.
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
     private let serversStore: ServersStore
     private let bridgeStore: BridgeStore
     private var statusItem: NSStatusItem?
+    private var statusPopover: NSPopover?
+    private var popoverEventMonitor: Any?
     private var window: NSWindow?
     private var mainViewController: MainViewController?
     private var signalSources: [DispatchSourceSignal] = []
@@ -55,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        removePopoverEventMonitor()
         bridgeStore.shutdown()
         serversStore.shutdownAll()
     }
@@ -68,7 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return true
     }
 
-    // MARK: - Menubar Status Item
+    // MARK: - Menubar Status Item & Popover
 
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -89,15 +93,91 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
         guard let event = NSApp.currentEvent else {
-            showMainWindow()
+            toggleStatusPopover(for: sender)
             return
         }
 
         if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+            closeStatusPopover()
             presentStatusMenu(for: sender)
         } else {
-            showMainWindow()
+            toggleStatusPopover(for: sender)
         }
+    }
+
+    private func toggleStatusPopover(for button: NSStatusBarButton) {
+        if let popover = statusPopover, popover.isShown {
+            closeStatusPopover()
+            return
+        }
+
+        let popover = makeStatusPopover()
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+        installPopoverEventMonitor()
+    }
+
+    private func makeStatusPopover() -> NSPopover {
+        if let existing = statusPopover {
+            return existing
+        }
+
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+
+        let rootView = MenubarPopoverView(
+            onOpenMainWindow: { [weak self] in
+                self?.closeStatusPopover()
+                DispatchQueue.main.async {
+                    self?.showMainWindow()
+                }
+            },
+            onSelectServer: { [weak self] serverID in
+                guard let self else { return }
+                self.serversStore.selectedServerID = serverID
+                self.closeStatusPopover()
+                DispatchQueue.main.async {
+                    self.showMainWindow()
+                }
+            }
+        )
+        .environment(serversStore)
+        .environment(bridgeStore)
+
+        let hostingController = NSHostingController(rootView: rootView)
+        hostingController.sizingOptions = .preferredContentSize
+        popover.contentViewController = hostingController
+        statusPopover = popover
+        return popover
+    }
+
+    private func closeStatusPopover() {
+        statusPopover?.performClose(nil)
+        removePopoverEventMonitor()
+    }
+
+    private func installPopoverEventMonitor() {
+        removePopoverEventMonitor()
+        popoverEventMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.closeStatusPopover()
+            }
+        }
+    }
+
+    private func removePopoverEventMonitor() {
+        if let monitor = popoverEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            popoverEventMonitor = nil
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        removePopoverEventMonitor()
     }
 
     private func presentStatusMenu(for button: NSStatusBarButton) {
@@ -133,9 +213,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let quitItem = NSMenuItem(title: "Quit Warplet Bridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quitItem)
 
-        statusItem?.menu = menu
-        button.performClick(nil)
-        statusItem?.menu = nil
+        let anchorY = button.isFlipped ? button.bounds.height + 4 : 0
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchorY), in: button)
     }
 
     // MARK: - Main Window Management
@@ -152,6 +231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.minSize = NSSize(width: 720, height: 420)
         window.contentViewController = viewController
         window.isReleasedWhenClosed = false
+        window.collectionBehavior.insert(.moveToActiveSpace)
         window.delegate = self
         window.setFrameAutosaveName("WarpletBridgeMainWindow")
         window.center()
@@ -161,11 +241,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func showMainWindow() {
+        closeStatusPopover()
         if window == nil {
             setupMainWindow()
         }
         guard let window else { return }
-        NSApp.activate(ignoringOtherApps: true)
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
+        NSApp.activate()
+        window.orderFrontRegardless()
         window.makeKeyAndOrderFront(nil)
     }
 

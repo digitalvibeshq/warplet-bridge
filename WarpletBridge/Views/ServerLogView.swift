@@ -203,46 +203,23 @@ struct ServerLogView: View {
         .padding(.vertical, 7)
     }
 
+    @ViewBuilder
     private func logStreamView(logs: [LogEntry]) -> some View {
-        ScrollViewReader { proxy in
-            ScrollView([.vertical, .horizontal]) {
-                if logs.isEmpty {
-                    VStack(spacing: 6) {
-                        Text("No log output yet")
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        Text("Start the server to stream MCP process logs here.")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 260)
-                    .padding()
-                } else {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(logs) { entry in
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text(Self.timeFormatter.string(from: entry.timestamp))
-                                    .foregroundStyle(.secondary)
-                                Text(streamBadge(entry.stream))
-                                    .foregroundStyle(streamColor(entry.stream))
-                                    .frame(width: 28, alignment: .leading)
-                                Text(entry.message)
-                                    .foregroundStyle(entry.stream == .stderr ? Color.orange : Color.primary)
-                            }
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .textSelection(.enabled)
-                            .id(entry.id)
-                        }
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
+        if logs.isEmpty {
+            VStack(spacing: 6) {
+                Text("No log output yet")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Text("Start the server to stream MCP process logs here.")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding()
             .background(Color(nsColor: .textBackgroundColor))
-            .onChange(of: logs.last?.id) { _, lastID in
-                guard autoScroll, let lastID else { return }
-                proxy.scrollTo(lastID, anchor: .bottom)
-            }
+        } else {
+            LogTextView(logs: logs, autoScroll: autoScroll)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -285,22 +262,6 @@ struct ServerLogView: View {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return logs }
         return logs.filter { $0.message.localizedCaseInsensitiveContains(query) }
-    }
-
-    private func streamBadge(_ stream: LogEntry.Stream) -> String {
-        switch stream {
-        case .stdout: "OUT"
-        case .stderr: "ERR"
-        case .system: "SYS"
-        }
-    }
-
-    private func streamColor(_ stream: LogEntry.Stream) -> Color {
-        switch stream {
-        case .stdout: .secondary
-        case .stderr: .orange
-        case .system: .blue
-        }
     }
 
     private func statusBadge(_ status: ServerStatus) -> some View {
