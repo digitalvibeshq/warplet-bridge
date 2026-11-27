@@ -7,6 +7,10 @@ import Foundation
 ///   wrapper like `npx` exits and reparents `node`.
 /// - Stdin writes are non-blocking and queued FIFO on `ioQueue` with an on-demand `DispatchSourceWrite`,
 ///   so a stalled child process that stops reading stdin can never freeze the main actor.
+/// - Stdin descriptor closing is deferred to the active write source's cancel handler (matching stdout/stderr),
+///   avoiding closing an fd while kqueue still monitors it.
+/// - Async write errors (e.g. `EPIPE` when a child closes stdin while staying alive) are reported immediately
+///   via the per-write `onError` callback so callers do not wait for a request timeout.
 /// - The exit monitor strongly retains `self` until `waitpid` reaps the child, preventing zombies
 ///   even if callers drop their reference right after calling `terminate()`.
 /// - Stdout and stderr pipes are synchronously drained on the serial `ioQueue` before `onExit` fires,
@@ -30,6 +34,7 @@ final class StdioProcess: @unchecked Sendable {
         case spawnFailed(Int32)
         case stdinClosed
         case stdinBufferFull
+        case writeFailed(Int32)
 
         var errorDescription: String? {
             switch self {
@@ -41,13 +46,20 @@ final class StdioProcess: @unchecked Sendable {
                 return "Process stdin is closed."
             case .stdinBufferFull:
                 return "Process stdin write buffer is full (child is not reading stdin)."
+            case .writeFailed(let code):
+                return "Failed writing to process stdin: \(String(cString: strerror(code)))"
             }
         }
     }
 
-    static let maxStdoutLineBytes = 16 * 1024 * 1024 // 16 MB safety cap per JSON-RPC line
-    static let maxStderrLineBytes = 256 * 1024       // 256 KB safety cap per log line
+    static let maxStdoutLineBytes = 16 * 1024 * 1024   // 16 MB safety cap per JSON-RPC line
+    static let maxStderrLineBytes = 256 * 1024         // 256 KB safety cap per log line
     static let maxPendingStdinBytes = 16 * 1024 * 1024 // 16 MB outbound queue cap
+
+    private struct PendingWrite {
+        let data: Data
+        let onError: (@Sendable (Error) -> Void)?
+    }
 
     /// Bounded newline-delimited reader shared by both stdout and stderr pipes.
     private struct LineBuffer {
@@ -133,8 +145,10 @@ final class StdioProcess: @unchecked Sendable {
     private var stdoutSource: DispatchSourceRead?
     private var stderrSource: DispatchSourceRead?
     private var stdinWriteSource: DispatchSourceWrite?
+    private var activeWriteSourceCount = 0
+    private var deferredCloseStdinFD: Int32 = -1
     private var processSource: DispatchSourceProcess?
-    private var pendingWrites: [Data] = []
+    private var pendingWrites: [PendingWrite] = []
     private var currentWriteOffset = 0
     private var stdoutLineBuffer = LineBuffer(
         maxBytes: StdioProcess.maxStdoutLineBytes,
@@ -257,11 +271,17 @@ final class StdioProcess: @unchecked Sendable {
 
     deinit {
         closeStdinFDImmediately()
+        if deferredCloseStdinFD >= 0 {
+            Darwin.close(deferredCloseStdinFD)
+            deferredCloseStdinFD = -1
+        }
     }
 
     /// Enqueues `data` (expected to be newline-delimited JSON) for non-blocking FIFO writing to
     /// child stdin on `ioQueue`. Never blocks the calling thread (even on payloads > 64 KB).
-    func write(_ data: Data) throws {
+    /// Any asynchronous write error (such as `EPIPE` if the child closes stdin while staying alive)
+    /// is delivered immediately via `onError`.
+    func write(_ data: Data, onError: (@Sendable (Error) -> Void)? = nil) throws {
         guard !data.isEmpty else { return }
 
         stateLock.lock()
@@ -278,8 +298,13 @@ final class StdioProcess: @unchecked Sendable {
         pendingStdinByteCount += data.count
         stateLock.unlock()
 
+        let entry = PendingWrite(data: data, onError: onError)
         ioQueue.async { [weak self] in
-            self?.enqueueAndFlushStdin(data)
+            guard let self else {
+                onError?(SpawnError.stdinClosed)
+                return
+            }
+            self.enqueueAndFlushStdin(entry)
         }
     }
 
@@ -292,7 +317,7 @@ final class StdioProcess: @unchecked Sendable {
         stateLock.unlock()
 
         ioQueue.async { [weak self] in
-            self?.closeStdinOnIOQueue()
+            self?.closeStdinOnIOQueue(error: SpawnError.stdinClosed)
         }
 
         let pgid = processGroupID
@@ -316,8 +341,6 @@ final class StdioProcess: @unchecked Sendable {
         isStopping = true
         stateLock.unlock()
 
-        closeStdinFDImmediately()
-
         let pgid = processGroupID
         guard pgid > 0 else { return }
         _ = Darwin.kill(-pgid, SIGTERM)
@@ -331,16 +354,17 @@ final class StdioProcess: @unchecked Sendable {
 
     // MARK: - Non-Blocking Stdin Writer (Serialized on `ioQueue`)
 
-    private func enqueueAndFlushStdin(_ data: Data) {
+    private func enqueueAndFlushStdin(_ entry: PendingWrite) {
         stateLock.lock()
         let closed = stdinFD < 0 || hasExited || isStopping
         stateLock.unlock()
         if closed {
-            decrementPendingStdinBytes(by: data.count)
+            decrementPendingStdinBytes(by: entry.data.count)
+            entry.onError?(SpawnError.stdinClosed)
             return
         }
 
-        pendingWrites.append(data)
+        pendingWrites.append(entry)
         flushPendingStdinWrites()
     }
 
@@ -351,12 +375,12 @@ final class StdioProcess: @unchecked Sendable {
         stateLock.unlock()
 
         guard !closed else {
-            clearPendingWritesOnIOQueue()
+            failAndClearPendingWrites(with: SpawnError.stdinClosed)
             return
         }
 
         while !pendingWrites.isEmpty {
-            let chunk = pendingWrites[0]
+            let chunk = pendingWrites[0].data
             let remaining = chunk.count - currentWriteOffset
             if remaining <= 0 {
                 pendingWrites.removeFirst()
@@ -385,40 +409,56 @@ final class StdioProcess: @unchecked Sendable {
                     armStdinWriteSource(fd: fd)
                     return
                 }
-                // Broken pipe or closed descriptor: tear down pending writes cleanly.
-                closeStdinOnIOQueue()
+                // Broken pipe or closed descriptor: fail all pending writes immediately and close stdin.
+                closeStdinOnIOQueue(error: SpawnError.writeFailed(err))
                 return
             } else {
                 break
             }
         }
 
-        // All queued bytes written; tear down the on-demand write source so it stops firing.
+        // All queued bytes written; cancel the on-demand write source (fd stays open).
         cancelStdinWriteSource()
     }
 
     private func armStdinWriteSource(fd: Int32) {
         guard stdinWriteSource == nil else { return }
         let source = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: ioQueue)
+        activeWriteSourceCount += 1
         source.setEventHandler { [weak self] in
             self?.flushPendingStdinWrites()
+        }
+        // Capture `self` strongly in cancel handler so a deferred `close(fd)` always runs after
+        // kqueue finishes deregistering the descriptor, then releases `self`.
+        source.setCancelHandler {
+            self.activeWriteSourceCount -= 1
+            if self.activeWriteSourceCount == 0, self.deferredCloseStdinFD >= 0 {
+                let fdToClose = self.deferredCloseStdinFD
+                self.deferredCloseStdinFD = -1
+                Darwin.close(fdToClose)
+            }
         }
         stdinWriteSource = source
         source.resume()
     }
 
     private func cancelStdinWriteSource() {
-        stdinWriteSource?.cancel()
+        guard let source = stdinWriteSource else { return }
         stdinWriteSource = nil
+        source.cancel()
     }
 
-    private func clearPendingWritesOnIOQueue() {
-        cancelStdinWriteSource()
+    private func failAndClearPendingWrites(with error: Error) {
+        let failed = pendingWrites
         pendingWrites.removeAll(keepingCapacity: false)
         currentWriteOffset = 0
         stateLock.lock()
         pendingStdinByteCount = 0
         stateLock.unlock()
+
+        for item in failed {
+            item.onError?(error)
+        }
     }
 
     private func decrementPendingStdinBytes(by count: Int) {
@@ -427,9 +467,30 @@ final class StdioProcess: @unchecked Sendable {
         stateLock.unlock()
     }
 
-    private func closeStdinOnIOQueue() {
-        clearPendingWritesOnIOQueue()
-        closeStdinFDImmediately()
+    /// Closes stdin safely with respect to libdispatch: if any `DispatchSourceWrite` is active or
+    /// cancelling on `fd`, `Darwin.close(fd)` is deferred to its cancel handler after kqueue deregisters.
+    private func closeStdinOnIOQueue(error: Error) {
+        stateLock.lock()
+        let fd = stdinFD
+        stdinFD = -1
+        pendingStdinByteCount = 0
+        stateLock.unlock()
+
+        failAndClearPendingWrites(with: error)
+
+        if let source = stdinWriteSource {
+            stdinWriteSource = nil
+            if fd >= 0 {
+                deferredCloseStdinFD = fd
+            }
+            source.cancel()
+        } else if activeWriteSourceCount > 0 {
+            if fd >= 0 {
+                deferredCloseStdinFD = fd
+            }
+        } else if fd >= 0 {
+            Darwin.close(fd)
+        }
     }
 
     private func closeStdinFDImmediately() {
@@ -588,7 +649,7 @@ final class StdioProcess: @unchecked Sendable {
         // Cancel and nil `processSource` (releasing its strong capture of `self`).
         processSource?.cancel()
         processSource = nil
-        closeStdinOnIOQueue()
+        closeStdinOnIOQueue(error: SpawnError.stdinClosed)
 
         let status = Self.decodeWaitStatus(rawStatus)
         onExit(status)

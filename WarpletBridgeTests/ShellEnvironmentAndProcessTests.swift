@@ -135,4 +135,49 @@ struct ShellEnvironmentAndProcessTests {
 
         #expect(elapsed < .milliseconds(500))
     }
+
+    @Test("Fails pending JSON-RPC request immediately when child closes stdin while staying alive")
+    @MainActor
+    func failsImmediatelyWhenChildClosesStdin() async throws {
+        // Child immediately closes stdin, signals readiness on stdout, then keeps running for 5s.
+        let ready = AsyncStream<Void>.makeStream()
+        let process = try StdioProcess(
+            executablePath: "/bin/sh",
+            arguments: ["-c", "exec <&-; echo READY; sleep 5"],
+            environment: ["PATH": "/usr/bin:/bin"],
+            workingDirectory: nil,
+            onStdoutLine: { data in
+                if String(decoding: data, as: UTF8.self) == "READY" {
+                    ready.continuation.yield(())
+                    ready.continuation.finish()
+                }
+            },
+            onStderrLine: { _ in },
+            onExit: { _ in }
+        )
+        defer { process.terminate(gracePeriodSeconds: 0.2) }
+
+        for await _ in ready.stream { break }
+
+        let bridge = MCPJSONRPCBridge(process: process)
+        let prepared = try bridge.prepareRequest([
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+        ])
+
+        let started = ContinuousClock.now
+        do {
+            _ = try await bridge.sendPreparedRequest(prepared, timeout: .seconds(30))
+            Issue.record("Expected writeFailed error when child closed stdin")
+        } catch let error as MCPBridgeError {
+            let elapsed = started.duration(to: .now)
+            #expect(elapsed < .seconds(2))
+            if case .writeFailed = error {
+                // Expected immediate broken-pipe failure.
+            } else {
+                Issue.record("Expected .writeFailed, got \(error)")
+            }
+        }
+    }
 }

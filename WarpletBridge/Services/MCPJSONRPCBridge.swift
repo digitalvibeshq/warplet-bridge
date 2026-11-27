@@ -208,23 +208,34 @@ final class MCPJSONRPCBridge {
                 )
 
                 do {
-                    try self.process.write(prepared.lineData)
-                } catch {
-                    if let pending = self.pendingRequests.removeValue(forKey: internalID) {
-                        pending.timeoutTask.cancel()
-                        pending.continuation.resume(throwing: MCPBridgeError.writeFailed(error.localizedDescription))
+                    try self.process.write(prepared.lineData) { [weak self] writeError in
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                self?.failPendingRequest(
+                                    internalID: internalID,
+                                    error: MCPBridgeError.writeFailed(writeError.localizedDescription)
+                                )
+                            }
+                        }
                     }
+                } catch {
+                    self.failPendingRequest(
+                        internalID: internalID,
+                        error: MCPBridgeError.writeFailed(error.localizedDescription)
+                    )
                 }
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let pending = self.pendingRequests.removeValue(forKey: internalID) {
-                    pending.timeoutTask.cancel()
-                    pending.continuation.resume(throwing: CancellationError())
-                }
+                self?.failPendingRequest(internalID: internalID, error: CancellationError())
             }
         }
+    }
+
+    private func failPendingRequest(internalID: Int64, error: Error) {
+        guard let pending = pendingRequests.removeValue(forKey: internalID) else { return }
+        pending.timeoutTask.cancel()
+        pending.continuation.resume(throwing: error)
     }
 
     func sendInternalRequest(
