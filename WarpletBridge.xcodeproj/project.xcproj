@@ -10,6 +10,21 @@
       "Base",
     ],
   },
+  "packages": [
+    {
+      "kind": "remote",
+      "repository": "https://github.com/hummingbird-project/hummingbird.git",
+      "version": {
+        "up-to-next-major-version": "2.23.0",
+      },
+    }, {
+      "kind": "remote",
+      "repository": "https://github.com/swift-server/async-http-client.git",
+      "version": {
+        "up-to-next-major-version": "1.23.0",
+      },
+    },
+  ],
   "files": [
     {
       "kind": "group",
@@ -21,6 +36,36 @@
         { "path": "MainMenu.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
         { "path": "MainViewController.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
         { "path": "WarpletBridge.entitlements" },
+        {
+          "kind": "group",
+          "path": "Models",
+          "children": [
+            { "path": "MCPServerConfig.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "ServerRuntimeState.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "BridgeSettings.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+          ],
+        }, {
+          "kind": "group",
+          "path": "Services",
+          "children": [
+            { "path": "ServerConfigStore.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "BridgeTokenStore.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "ShellEnvironment.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "PortAllocator.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "MCPProcessManager.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "BridgeHTTPServer.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "BridgeAppController.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+          ],
+        }, {
+          "kind": "group",
+          "path": "Views",
+          "children": [
+            { "path": "ServerSidebarView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "ServerLogView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "ServerEditorView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "SettingsView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+          ],
+        },
       ],
     }, {
       "kind": "group",
@@ -38,6 +83,18 @@
       "product-type": "application",
       "build-phases": [
         "compile-sources",
+        "frameworks",
+      ],
+      "package-product-members": [
+        {
+          "package": "async-http-client",
+          "product-name": "AsyncHTTPClient",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "package": "hummingbird",
+          "product-name": "Hummingbird",
+          "build-phase": { "build-phase": "frameworks" },
+        },
       ],
       "build-settings": {
         "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
