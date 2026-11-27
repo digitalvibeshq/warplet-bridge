@@ -56,6 +56,7 @@ struct ServerLogView: View {
         .onChange(of: server.id) { _, _ in
             showConnectPopover = false
             copiedEndpoint = false
+            isHoveringStop = false
         }
     }
 
@@ -122,19 +123,19 @@ struct ServerLogView: View {
 
                     if isStoppingOrActive {
                         Button {
+                            isHoveringStop = false
                             serversStore.toggleServer(id: server.id, bridgePort: bridgeStore.port)
                         } label: {
-                            Label("Stop", systemImage: "stop.fill")
-                                .foregroundStyle(isHoveringStop ? .red : .primary)
+                            HStack(spacing: 4) {
+                                Image(systemName: "stop.fill")
+                                    .font(.system(size: 9))
+                                Text("Stop")
+                            }
+                            .foregroundStyle(isHoveringStop ? .red : .primary)
                         }
                         .buttonStyle(.bordered)
-                        .tint(isHoveringStop ? .red : nil)
                         .controlSize(.small)
-                        .onHover { hovering in
-                            withAnimation(.easeInOut(duration: 0.12)) {
-                                isHoveringStop = hovering
-                            }
-                        }
+                        .onHover { isHoveringStop = $0 }
                     } else {
                         Button {
                             serversStore.toggleServer(id: server.id, bridgePort: bridgeStore.port)
