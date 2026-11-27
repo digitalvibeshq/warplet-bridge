@@ -1,26 +1,28 @@
 import AppKit
 import SwiftUI
 
-/// Read-only `NSTextView` log surface supporting native multi-line selection, copy, and incremental appends.
+/// AppKit `NSTextView`-backed log viewer with O(new lines) sliding-window updates even at the 2000-line cap,
+/// multi-line text selection, Cmd+C copy, and Cmd+F find bar support.
 struct LogTextView: NSViewRepresentable {
     let logs: [LogEntry]
     let autoScroll: Bool
 
-    private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        return formatter
-    }()
-
     private static let monoFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-
+    private static let badgeFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
     private static let hangingParagraphStyle: NSParagraphStyle = {
-        let prefix = NSAttributedString(string: "00:00:00  SYS  ", attributes: [.font: monoFont])
         let style = NSMutableParagraphStyle()
-        style.headIndent = ceil(prefix.size().width)
+        style.lineBreakMode = .byWordWrapping
         style.lineSpacing = 2
+        let prefixWidth = ("00:00:00  SYS  " as NSString).size(withAttributes: [.font: monoFont]).width
+        style.headIndent = ceil(prefixWidth)
         return style
     }()
+
+    final class Coordinator {
+        var renderedIDs: [UUID] = []
+        /// Exact UTF-16 length of each rendered entry (excluding the `\n` separator between entries).
+        var entryUTF16Lengths: [Int] = []
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -31,7 +33,6 @@ struct LogTextView: NSViewRepresentable {
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
-        scrollView.borderType = .noBorder
         scrollView.drawsBackground = true
         scrollView.backgroundColor = .textBackgroundColor
 
@@ -40,7 +41,6 @@ struct LogTextView: NSViewRepresentable {
             textView.isSelectable = true
             textView.isRichText = true
             textView.importsGraphics = false
-            textView.allowsUndo = false
             textView.usesFindBar = true
             textView.isIncrementalSearchingEnabled = true
             textView.drawsBackground = true
@@ -63,31 +63,75 @@ struct LogTextView: NSViewRepresentable {
         }
 
         let coordinator = context.coordinator
-        let newIDs = logs.map(\.id)
 
-        if newIDs == coordinator.renderedIDs {
+        // Fast-path: identical boundaries & count.
+        if logs.count == coordinator.renderedIDs.count,
+           logs.first?.id == coordinator.renderedIDs.first,
+           logs.last?.id == coordinator.renderedIDs.last {
             return
         }
 
-        let isPureAppend = !coordinator.renderedIDs.isEmpty
-            && newIDs.count > coordinator.renderedIDs.count
-            && newIDs[coordinator.renderedIDs.count - 1] == coordinator.renderedIDs.last
-            && newIDs.first == coordinator.renderedIDs.first
-
-        if isPureAppend {
-            let added = logs[coordinator.renderedIDs.count...]
-            let chunk = Self.buildAttributedString(for: added, leadingNewline: true)
-            storage.beginEditing()
-            storage.append(chunk)
-            storage.endEditing()
-        } else {
-            let full = Self.buildAttributedString(for: logs, leadingNewline: false)
-            storage.beginEditing()
-            storage.setAttributedString(full)
-            storage.endEditing()
+        if logs.isEmpty {
+            if storage.length > 0 {
+                storage.beginEditing()
+                storage.setAttributedString(NSAttributedString())
+                storage.endEditing()
+            }
+            coordinator.renderedIDs.removeAll(keepingCapacity: true)
+            coordinator.entryUTF16Lengths.removeAll(keepingCapacity: true)
+            return
         }
 
-        coordinator.renderedIDs = newIDs
+        // Sliding-window incremental update: handles both pure appends (trimCount == 0)
+        // AND capped rolling buffers where the oldest N lines were trimmed and M new lines appended.
+        if !coordinator.renderedIDs.isEmpty,
+           let firstNewID = logs.first?.id,
+           let trimCount = coordinator.renderedIDs.firstIndex(of: firstNewID) {
+            let overlapCount = coordinator.renderedIDs.count - trimCount
+            if overlapCount > 0,
+               overlapCount <= logs.count,
+               coordinator.renderedIDs.last == logs[overlapCount - 1].id {
+                storage.beginEditing()
+
+                if trimCount > 0 {
+                    // Each trimmed entry was followed by a single "\n" separator (overlapCount > 0 guarantees it).
+                    let deleteChars = coordinator.entryUTF16Lengths[0..<trimCount].reduce(0, +) + trimCount
+                    let clampedDelete = min(deleteChars, storage.length)
+                    if clampedDelete > 0 {
+                        storage.deleteCharacters(in: NSRange(location: 0, length: clampedDelete))
+                    }
+                    coordinator.renderedIDs.removeFirst(trimCount)
+                    coordinator.entryUTF16Lengths.removeFirst(trimCount)
+                }
+
+                if overlapCount < logs.count {
+                    let added = logs[overlapCount...]
+                    let (chunk, addedLengths) = Self.buildAttributedString(
+                        for: added,
+                        leadingNewline: !coordinator.renderedIDs.isEmpty
+                    )
+                    storage.append(chunk)
+                    coordinator.renderedIDs.append(contentsOf: added.map(\.id))
+                    coordinator.entryUTF16Lengths.append(contentsOf: addedLengths)
+                }
+
+                storage.endEditing()
+
+                if autoScroll {
+                    textView.scrollToEndOfDocument(nil)
+                }
+                return
+            }
+        }
+
+        // Full rebuild fallback (server switched, filter changed, or cleared).
+        let (full, lengths) = Self.buildAttributedString(for: logs, leadingNewline: false)
+        storage.beginEditing()
+        storage.setAttributedString(full)
+        storage.endEditing()
+
+        coordinator.renderedIDs = logs.map(\.id)
+        coordinator.entryUTF16Lengths = lengths
 
         if autoScroll {
             textView.scrollToEndOfDocument(nil)
@@ -97,8 +141,10 @@ struct LogTextView: NSViewRepresentable {
     private static func buildAttributedString<C: Collection>(
         for entries: C,
         leadingNewline: Bool
-    ) -> NSAttributedString where C.Element == LogEntry {
+    ) -> (NSAttributedString, [Int]) where C.Element == LogEntry {
         let result = NSMutableAttributedString()
+        var lengths: [Int] = []
+        lengths.reserveCapacity(entries.count)
         var needsNewline = leadingNewline
 
         for entry in entries {
@@ -110,7 +156,9 @@ struct LogTextView: NSViewRepresentable {
             }
             needsNewline = true
 
-            let timestamp = timeFormatter.string(from: entry.timestamp)
+            let entryStart = result.length
+
+            let timestamp = ViewFormatters.timeFormatter.string(from: entry.timestamp)
             result.append(NSAttributedString(string: "\(timestamp)  ", attributes: [
                 .font: monoFont,
                 .foregroundColor: NSColor.secondaryLabelColor,
@@ -123,20 +171,20 @@ struct LogTextView: NSViewRepresentable {
             switch entry.stream {
             case .stdout:
                 badge = "OUT"
-                badgeColor = .secondaryLabelColor
+                badgeColor = .labelColor
                 messageColor = .labelColor
             case .stderr:
                 badge = "ERR"
-                badgeColor = .systemOrange
-                messageColor = .systemOrange
+                badgeColor = .systemRed
+                messageColor = .systemRed
             case .system:
                 badge = "SYS"
                 badgeColor = .systemBlue
-                messageColor = .labelColor
+                messageColor = .secondaryLabelColor
             }
 
             result.append(NSAttributedString(string: "\(badge)  ", attributes: [
-                .font: monoFont,
+                .font: badgeFont,
                 .foregroundColor: badgeColor,
                 .paragraphStyle: hangingParagraphStyle,
             ]))
@@ -146,12 +194,10 @@ struct LogTextView: NSViewRepresentable {
                 .foregroundColor: messageColor,
                 .paragraphStyle: hangingParagraphStyle,
             ]))
+
+            lengths.append(result.length - entryStart)
         }
 
-        return result
-    }
-
-    final class Coordinator {
-        var renderedIDs: [UUID] = []
+        return (result, lengths)
     }
 }

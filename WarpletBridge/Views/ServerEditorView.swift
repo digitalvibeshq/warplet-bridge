@@ -484,7 +484,7 @@ struct ServerEditorView: View {
         )
 
         if existingServer != nil {
-            serversStore.updateServer(config, bridgePort: bridgeStore.port)
+            serversStore.updateServer(config)
         } else {
             serversStore.addServer(config)
         }

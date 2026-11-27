@@ -22,7 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     override init() {
         let configFile = ServerConfigFile()
         let shell = ShellEnvironment()
-        let processManager = MCPProcessManager(shell: shell)
+        let processManager = MCPProcessManager(shellEnvironment: shell)
         let configImporter = MCPConfigImporter()
         let iconService = ServerIconService()
         let crashNotifier = CrashNotificationService()
@@ -58,7 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         applyPresentationMode(bridgeStore.presentationMode, preserveWindowFocus: false)
         setupMainWindow()
         bridgeStore.start()
-        serversStore.startAutoStartServers(bridgePort: bridgeStore.port)
+        serversStore.startAutoStartServers()
         showMainWindow()
     }
 
@@ -78,7 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     func applicationWillTerminate(_ notification: Notification) {
         removePopoverEventMonitor()
         bridgeStore.shutdown()
-        serversStore.shutdownAll()
+        serversStore.stopAllSync()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

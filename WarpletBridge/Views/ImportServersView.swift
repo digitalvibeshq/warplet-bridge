@@ -167,8 +167,7 @@ struct ImportServersView: View {
             Button(importButtonTitle) {
                 serversStore.importServers(
                     selectedServers,
-                    startImmediately: startImmediately,
-                    bridgePort: bridgeStore.port
+                    startImmediately: startImmediately
                 )
                 onDismiss()
             }

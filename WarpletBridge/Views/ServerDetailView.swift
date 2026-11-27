@@ -1,8 +1,25 @@
 import SwiftUI
 
-/// SwiftUI leaf view rendered inside the AppKit detail pane showing header controls,
-/// Overview (Tools playground), live Traffic inspector, and raw process Logs.
-struct ServerLogView: View {
+/// Tabs inside the server detail pane.
+enum ServerDetailTab: String, CaseIterable, Identifiable {
+    case overview
+    case traffic
+    case logs
+
+    var id: String { rawValue }
+
+    var displayLabel: String {
+        switch self {
+        case .overview: "Overview"
+        case .traffic: "Traffic"
+        case .logs: "Logs"
+        }
+    }
+}
+
+/// SwiftUI detail pane hosting the server header controls, segmented tabs
+/// (Overview, Traffic, Logs), and the first-launch discovery empty state.
+struct ServerDetailView: View {
     @Environment(ServersStore.self) private var serversStore
     @Environment(BridgeStore.self) private var bridgeStore
 
@@ -13,17 +30,8 @@ struct ServerLogView: View {
     @State private var selectedTab: ServerDetailTab = .overview
     @State private var showDetails = false
     @State private var showConnectPopover = false
-    @State private var searchText = ""
-    @State private var autoScroll = true
     @State private var copiedEndpoint = false
-    @State private var copiedLogs = false
     @State private var isHoveringStop = false
-
-    private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        return formatter
-    }()
 
     var body: some View {
         if let server = serversStore.selectedServer {
@@ -49,7 +57,7 @@ struct ServerLogView: View {
             case .traffic:
                 ServerTrafficTabView(server: server)
             case .logs:
-                logsTabContent(for: server)
+                ServerLogsTabView(server: server)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -124,7 +132,7 @@ struct ServerLogView: View {
                     if isStoppingOrActive {
                         Button {
                             isHoveringStop = false
-                            serversStore.toggleServer(id: server.id, bridgePort: bridgeStore.port)
+                            serversStore.toggleServer(id: server.id)
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "stop.fill")
@@ -138,7 +146,7 @@ struct ServerLogView: View {
                         .onHover { isHoveringStop = $0 }
                     } else {
                         Button {
-                            serversStore.toggleServer(id: server.id, bridgePort: bridgeStore.port)
+                            serversStore.toggleServer(id: server.id)
                         } label: {
                             Label("Start", systemImage: "play.fill")
                         }
@@ -147,7 +155,7 @@ struct ServerLogView: View {
                     }
 
                     Button {
-                        serversStore.restartServer(id: server.id, bridgePort: bridgeStore.port)
+                        serversStore.restartServer(id: server.id)
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
@@ -167,7 +175,6 @@ struct ServerLogView: View {
                 }
             }
 
-            // Primary URL pill + uptime / status info + collapsible Details toggle
             HStack(spacing: 8) {
                 let url = server.endpointURL(port: bridgeStore.port)
                 Button {
@@ -327,105 +334,6 @@ struct ServerLogView: View {
         .background(.bar)
     }
 
-    // MARK: - Logs Tab
-
-    private func logsTabContent(for server: MCPServerConfig) -> some View {
-        let allLogs = serversStore.logs(for: server.id)
-        let filteredLogs = filterLogs(allLogs)
-
-        return VStack(spacing: 0) {
-            logToolbar(server: server, totalCount: allLogs.count, visibleCount: filteredLogs.count)
-            Divider()
-            logStreamView(logs: filteredLogs)
-        }
-    }
-
-    private func logToolbar(server: MCPServerConfig, totalCount: Int, visibleCount: Int) -> some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                    .font(.caption)
-                TextField("Filter logs...", text: $searchText)
-                    .textFieldStyle(.plain)
-                    .font(.caption)
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                            .font(.caption)
-                    }
-                    .buttonStyle(.borderless)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
-            .frame(maxWidth: 260)
-
-            Text(searchText.isEmpty ? "\(totalCount) lines" : "\(visibleCount) of \(totalCount) lines")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            Spacer()
-
-            Toggle("Auto-scroll", isOn: $autoScroll)
-                .toggleStyle(.checkbox)
-                .font(.caption)
-
-            Button {
-                let text = serversStore.logs(for: server.id)
-                    .map { "[\(Self.timeFormatter.string(from: $0.timestamp))] [\($0.stream.rawValue.uppercased())] \($0.message)" }
-                    .joined(separator: "\n")
-                copyToPasteboard(text)
-                copiedLogs = true
-                Task {
-                    try? await Task.sleep(for: .seconds(1.5))
-                    copiedLogs = false
-                }
-            } label: {
-                Label(copiedLogs ? "Copied" : "Copy", systemImage: copiedLogs ? "checkmark" : "doc.on.doc")
-                    .font(.caption)
-            }
-            .buttonStyle(.borderless)
-            .disabled(totalCount == 0)
-
-            Button {
-                serversStore.clearLogs(for: server.id)
-            } label: {
-                Label("Clear", systemImage: "trash")
-                    .font(.caption)
-            }
-            .buttonStyle(.borderless)
-            .disabled(totalCount == 0)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(.bar)
-    }
-
-    @ViewBuilder
-    private func logStreamView(logs: [LogEntry]) -> some View {
-        if logs.isEmpty {
-            VStack(spacing: 6) {
-                Text("No log output yet")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.secondary)
-                Text("Start the server to stream MCP process logs here.")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding()
-            .background(Color(nsColor: .textBackgroundColor))
-        } else {
-            LogTextView(logs: logs, autoScroll: autoScroll)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
     // MARK: - First-Launch Empty State
 
     private var emptyState: some View {
@@ -462,10 +370,9 @@ struct ServerLogView: View {
                     HStack(spacing: 10) {
                         Button("Import All (\(discovered.count))") {
                             let parsed = discovered.map { $0.server }
-                            serversStore.importServers(
+                            _ = serversStore.importServers(
                                 parsed,
-                                startImmediately: true,
-                                bridgePort: bridgeStore.port
+                                startImmediately: true
                             )
                         }
                         .buttonStyle(.borderedProminent)
@@ -517,12 +424,6 @@ struct ServerLogView: View {
             let allButLast = uniqueNames.dropLast().joined(separator: ", ")
             return "\(allButLast), and \(uniqueNames.last ?? "")"
         }
-    }
-
-    private func filterLogs(_ logs: [LogEntry]) -> [LogEntry] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return logs }
-        return logs.filter { $0.message.localizedCaseInsensitiveContains(query) }
     }
 
     private func statusBadge(_ status: ServerStatus, isRestarting: Bool) -> some View {

@@ -101,6 +101,10 @@ struct MCPTrafficEvent: Identifiable, Equatable, Sendable {
     let isError: Bool
     let errorMessage: String?
 
+    var approximateByteCount: Int {
+        requestJSON.utf8.count + (responseJSON?.utf8.count ?? 0) + 256
+    }
+
     init(
         id: UUID = UUID(),
         serverID: UUID,
@@ -131,82 +135,5 @@ struct MCPTrafficEvent: Identifiable, Equatable, Sendable {
         self.durationMs = durationMs
         self.isError = isError
         self.errorMessage = errorMessage
-    }
-}
-
-/// Active tab inside the server detail pane.
-enum ServerDetailTab: String, CaseIterable, Identifiable, Sendable {
-    case overview
-    case traffic
-    case logs
-
-    var id: String { rawValue }
-}
-
-/// Supported client snippet formats for the "Connect a client" helper.
-enum ClientConfigFormat: String, CaseIterable, Identifiable, Sendable {
-    case claudeCode
-    case cursor
-    case vsCode
-    case curl
-
-    var id: String { rawValue }
-
-    /// Produces a ready-to-paste configuration snippet with the server URL and bearer token filled in.
-    func snippet(server: MCPServerConfig, url: String, bearerToken: String) -> String {
-        switch self {
-        case .claudeCode:
-            return """
-            claude mcp add --transport http \(server.slug) \(url) \\
-              --header "Authorization: Bearer \(bearerToken)"
-            """
-
-        case .cursor:
-            let payload: [String: Any] = [
-                "mcpServers": [
-                    server.slug: [
-                        "url": url,
-                        "headers": [
-                            "Authorization": "Bearer \(bearerToken)",
-                        ],
-                    ],
-                ],
-            ]
-            return Self.prettyJSON(payload)
-
-        case .vsCode:
-            let payload: [String: Any] = [
-                "servers": [
-                    server.slug: [
-                        "type": "http",
-                        "url": url,
-                        "headers": [
-                            "Authorization": "Bearer \(bearerToken)",
-                        ],
-                    ],
-                ],
-            ]
-            return Self.prettyJSON(payload)
-
-        case .curl:
-            return """
-            curl -X POST \(url) \\
-              -H "Authorization: Bearer \(bearerToken)" \\
-              -H "Content-Type: application/json" \\
-              -H "Accept: application/json, text/event-stream" \\
-              -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}'
-            """
-        }
-    }
-
-    private static func prettyJSON(_ object: Any) -> String {
-        guard let data = try? JSONSerialization.data(
-            withJSONObject: object,
-            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        ),
-        let text = String(data: data, encoding: .utf8) else {
-            return "{}"
-        }
-        return text
     }
 }

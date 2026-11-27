@@ -1,7 +1,7 @@
 import AppKit
 
 let app = NSApplication.shared
-// Run exclusively as a menubar app with no Dock icon.
+// Start as accessory; AppDelegate applies the user's presentation mode (Dock, Menu Bar, or Both) on launch.
 app.setActivationPolicy(.accessory)
 
 let delegate = AppDelegate()

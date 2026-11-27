@@ -3,20 +3,40 @@ import Foundation
 /// Resolves and caches the user's login shell environment so `npx`, `uvx`, Homebrew,
 /// `mise`, `nvm`, and other CLI tools are found on `PATH` when launched from a GUI app.
 actor ShellEnvironment {
-    private var cachedEnvironment: [String: String]?
+    private static let cacheTTL: TimeInterval = 300
+    private static let shellTimeoutSeconds: TimeInterval = 5
+    private static let missRefreshCooldown: TimeInterval = 5
 
-    func environment() async -> [String: String] {
-        if let cachedEnvironment {
+    private var cachedEnvironment: [String: String]?
+    private var cachedAt: Date?
+    private var inFlightLoad: Task<[String: String], Never>?
+
+    func environment(forceRefresh: Bool = false) async -> [String: String] {
+        let now = Date()
+        if !forceRefresh,
+           let cachedEnvironment,
+           let cachedAt,
+           now.timeIntervalSince(cachedAt) < Self.cacheTTL {
             return cachedEnvironment
         }
-        let hydrated = await Task.detached(priority: .userInitiated) {
+
+        if let inFlightLoad {
+            return await inFlightLoad.value
+        }
+
+        let task = Task.detached(priority: .userInitiated) {
             Self.loadLoginShellEnvironment()
-        }.value
+        }
+        inFlightLoad = task
+        let hydrated = await task.value
+        inFlightLoad = nil
         cachedEnvironment = hydrated
+        cachedAt = Date()
         return hydrated
     }
 
     /// Resolves `command` to an executable file path using the hydrated login shell `PATH`.
+    /// If not found in a stale cache, refreshes once so newly installed tools are picked up without relaunch.
     func resolveExecutable(_ command: String, extraPATH: String? = nil) async -> ExecutableLookup {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -26,9 +46,27 @@ actor ShellEnvironment {
         let env = await environment()
         let pathValue = extraPATH ?? env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
 
-        return await Task.detached(priority: .userInitiated) {
+        let initial = await Task.detached(priority: .userInitiated) {
             Self.findExecutable(trimmed, pathValue: pathValue)
         }.value
+
+        if case .found = initial {
+            return initial
+        }
+
+        // If `command` wasn't found and we didn't specify an explicit override PATH,
+        // refresh the shell environment once (respecting a short cooldown) to pick up newly installed tools.
+        if extraPATH == nil,
+           let cachedAt,
+           Date().timeIntervalSince(cachedAt) >= Self.missRefreshCooldown {
+            let refreshedEnv = await environment(forceRefresh: true)
+            let refreshedPath = refreshedEnv["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+            return await Task.detached(priority: .userInitiated) {
+                Self.findExecutable(trimmed, pathValue: refreshedPath)
+            }.value
+        }
+
+        return initial
     }
 
     private static func findExecutable(_ command: String, pathValue: String) -> ExecutableLookup {
@@ -73,14 +111,20 @@ actor ShellEnvironment {
         ]
 
         let shellPath = fallback["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh"
-        let base = run(shell: shellPath, args: ["-l", "-i", "-c", "env -0"])
-            ?? run(shell: shellPath, args: ["-l", "-c", "env -0"])
+        // Prefer non-interactive login shell first (fast and avoids interactive prompts/rc hangs),
+        // then fall back to interactive login shell with a strict timeout.
+        let base = runWithTimeout(shell: shellPath, args: ["-l", "-c", "env -0"], timeout: shellTimeoutSeconds)
+            ?? runWithTimeout(shell: shellPath, args: ["-l", "-i", "-c", "env -0"], timeout: shellTimeoutSeconds)
             ?? fallback
 
         return ensureCommonPaths(in: base, extraPaths: extraPaths)
     }
 
-    private static func run(shell: String, args: [String]) -> [String: String]? {
+    private static func runWithTimeout(
+        shell: String,
+        args: [String],
+        timeout: TimeInterval
+    ) -> [String: String]? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: shell)
         process.arguments = args
@@ -90,18 +134,47 @@ actor ShellEnvironment {
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
 
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
+
         do {
             try process.run()
-            let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0, !data.isEmpty else {
-                return nil
-            }
-            let parsed = parseNullDelimitedEnv(data)
-            return parsed.isEmpty ? nil : parsed
         } catch {
             return nil
         }
+
+        // Read stdout concurrently so a large environment never blocks the pipe buffer.
+        final class DataBox: @unchecked Sendable {
+            var data = Data()
+        }
+        let box = DataBox()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
+        let timedOut = exitSemaphore.wait(timeout: .now() + timeout) == .timedOut
+        if timedOut {
+            process.terminate()
+            let pid = process.processIdentifier
+            if pid > 0 {
+                _ = kill(pid, SIGKILL)
+            }
+            try? stdoutPipe.fileHandleForReading.close()
+            _ = exitSemaphore.wait(timeout: .now() + 1)
+            return nil
+        }
+
+        _ = readGroup.wait(timeout: .now() + 1)
+        guard process.terminationStatus == 0, !box.data.isEmpty else {
+            return nil
+        }
+        let parsed = parseNullDelimitedEnv(box.data)
+        return parsed.isEmpty ? nil : parsed
     }
 
     private static func parseNullDelimitedEnv(_ data: Data) -> [String: String] {
@@ -126,10 +199,8 @@ actor ShellEnvironment {
             .split(separator: ":")
             .map(String.init)
         var merged = existing
-        for candidate in extraPaths where !merged.contains(candidate) {
-            if FileManager.default.fileExists(atPath: candidate) {
-                merged.append(candidate)
-            }
+        for path in extraPaths where !merged.contains(path) {
+            merged.append(path)
         }
         result["PATH"] = merged.joined(separator: ":")
         return result

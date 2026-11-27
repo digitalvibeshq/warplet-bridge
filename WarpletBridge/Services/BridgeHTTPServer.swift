@@ -37,8 +37,8 @@ final class BridgeHTTPServer {
         let error: String
     }
 
-    private struct JSONRPCErrorResponse: Codable, Sendable {
-        struct Body: Codable, Sendable {
+    private struct JSONRPCErrorResponse: Encodable, Sendable {
+        struct Body: Encodable, Sendable {
             let code: Int
             let message: String
         }
@@ -280,7 +280,7 @@ final class BridgeHTTPServer {
             }
 
             let authHeader = request.headers[.authorization]
-            guard BridgeKeychain.authorizationHeader(authHeader, matches: expectedToken) else {
+            guard BridgeAuth.authorizationHeader(authHeader, matches: expectedToken) else {
                 var response = jsonError(status: .unauthorized, message: "Unauthorized")
                 response.headers[.wwwAuthenticate] = "Bearer"
                 return response
@@ -326,6 +326,7 @@ final class BridgeHTTPServer {
 
     private let processManager: MCPProcessManager
     private var serverTask: Task<Void, Never>?
+    private var generation: UInt64 = 0
 
     var onStatusChange: ((BridgeServerStatus) -> Void)?
 
@@ -334,7 +335,11 @@ final class BridgeHTTPServer {
     }
 
     func start(port: Int, snapshotProvider: @escaping @Sendable () async -> BridgeRoutingSnapshot) {
-        stop()
+        serverTask?.cancel()
+        serverTask = nil
+        generation &+= 1
+        let activeGeneration = generation
+
         onStatusChange?(.starting)
 
         let handler = RequestHandler(processManager: processManager, snapshotProvider: snapshotProvider)
@@ -344,7 +349,8 @@ final class BridgeHTTPServer {
             configuration: .init(address: .hostname(BridgeURL.host, port: port)),
             onServerRunning: { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.onStatusChange?(.listening(port: port))
+                    guard let self, self.generation == activeGeneration else { return }
+                    self.onStatusChange?(.listening(port: port))
                 }
             }
         )
@@ -352,19 +358,24 @@ final class BridgeHTTPServer {
         serverTask = Task { [weak self] in
             do {
                 try await app.runService()
+                guard let self, self.generation == activeGeneration else { return }
                 if !Task.isCancelled {
-                    self?.onStatusChange?(.stopped)
+                    self.onStatusChange?(.stopped)
                 }
             } catch is CancellationError {
-                self?.onStatusChange?(.stopped)
+                guard let self, self.generation == activeGeneration else { return }
+                self.onStatusChange?(.stopped)
             } catch {
-                self?.onStatusChange?(.failed(error.localizedDescription))
+                guard let self, self.generation == activeGeneration else { return }
+                self.onStatusChange?(.failed(error.localizedDescription))
             }
         }
     }
 
     func stop() {
+        generation &+= 1
         serverTask?.cancel()
         serverTask = nil
+        onStatusChange?(.stopped)
     }
 }

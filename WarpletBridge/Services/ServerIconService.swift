@@ -1,13 +1,10 @@
 import AppKit
 import Foundation
 
-/// Resolves visual icons for MCP servers from local macOS apps/executables or GitHub org avatars for npm packages.
+/// Resolves visual icon bytes for MCP servers from local macOS apps/executables or GitHub org avatars.
+/// Returns encoded `Data` so stores remain free of `AppKit` image types.
 @MainActor
 final class ServerIconService {
-    private static let runnerExecutables: Set<String> = [
-        "npx", "npm", "pnpx", "pnpm", "bunx", "bun", "yarn", "uvx", "uv", "pipx", "node", "deno", "python", "python3",
-    ]
-
     private static let knownMacAppExecutables: [String: String] = [
         "safaridriver": "/Applications/Safari.app",
         "xcrun": "/Applications/Xcode.app",
@@ -69,7 +66,7 @@ final class ServerIconService {
         "puppeteer": "puppeteer",
     ]
 
-    private var cache: [String: NSImage] = [:]
+    private var cache: [String: Data] = [:]
     private var missedKeys: Set<String> = []
     private let session: URLSession
 
@@ -77,8 +74,8 @@ final class ServerIconService {
         self.session = session
     }
 
-    /// Resolves the best available icon for `server`, returning `nil` if no custom app or org icon applies.
-    func icon(for server: MCPServerConfig) async -> NSImage? {
+    /// Resolves encoded icon image bytes (PNG/TIFF) for `server`, returning `nil` if no app or org icon applies.
+    func iconData(for server: MCPServerConfig) async -> Data? {
         let key = cacheKey(for: server)
         if let cached = cache[key] {
             return cached
@@ -87,17 +84,15 @@ final class ServerIconService {
             return nil
         }
 
-        // 1. Local macOS app / executable icon (e.g. safaridriver -> Safari, or binaries inside a .app bundle).
-        if let localIcon = resolveLocalMacAppIcon(for: server) {
-            cache[key] = localIcon
-            return localIcon
+        if let localData = resolveLocalMacAppIconData(for: server) {
+            cache[key] = localData
+            return localData
         }
 
-        // 2. GitHub org avatar for npm / uvx packages.
         if let org = resolveGitHubOrg(for: server),
-           let avatar = await fetchGitHubAvatar(org: org) {
-            cache[key] = avatar
-            return avatar
+           let avatarData = await fetchGitHubAvatarData(org: org) {
+            cache[key] = avatarData
+            return avatarData
         }
 
         missedKeys.insert(key)
@@ -110,40 +105,58 @@ final class ServerIconService {
         "\(server.command)|\(server.args.prefix(3).joined(separator: " "))"
     }
 
-    private func resolveLocalMacAppIcon(for server: MCPServerConfig) -> NSImage? {
+    private func resolveLocalMacAppIconData(for server: MCPServerConfig) -> Data? {
         let trimmed = server.command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
         let expanded = (trimmed as NSString).expandingTildeInPath
         let executableName = URL(fileURLWithPath: expanded).lastPathComponent.lowercased()
 
-        // Explicit mapping for system CLI helpers tied to a macOS app (e.g., /usr/bin/safaridriver).
         if let appPath = Self.knownMacAppExecutables[executableName],
            FileManager.default.fileExists(atPath: appPath) {
-            return NSWorkspace.shared.icon(forFile: appPath)
+            return encodeIcon(NSWorkspace.shared.icon(forFile: appPath))
         }
 
-        // Skip generic package runners (`npx`, `uvx`, `node`, etc.) so they fall through to org avatars.
-        if Self.runnerExecutables.contains(executableName) {
+        if ShellCommandTokenizer.runnerExecutables.contains(executableName) {
             return nil
         }
 
-        // If the binary lives inside a `.app` bundle, use that `.app`'s icon.
         if let appBundlePath = enclosingAppBundlePath(for: expanded),
            FileManager.default.fileExists(atPath: appBundlePath) {
-            return NSWorkspace.shared.icon(forFile: appBundlePath)
+            return encodeIcon(NSWorkspace.shared.icon(forFile: appBundlePath))
         }
 
-        // Check if any argument references a `.app` bundle.
         for arg in server.args {
             let expandedArg = (arg as NSString).expandingTildeInPath
             if let appBundlePath = enclosingAppBundlePath(for: expandedArg),
                FileManager.default.fileExists(atPath: appBundlePath) {
-                return NSWorkspace.shared.icon(forFile: appBundlePath)
+                return encodeIcon(NSWorkspace.shared.icon(forFile: appBundlePath))
             }
         }
 
         return nil
+    }
+
+    private func encodeIcon(_ image: NSImage) -> Data? {
+        let size = NSSize(width: 64, height: 64)
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(size.width),
+            pixelsHigh: Int(size.height),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )
+        guard let rep else { return image.tiffRepresentation }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        image.draw(in: NSRect(origin: .zero, size: size))
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.representation(using: .png, properties: [:])
     }
 
     private func enclosingAppBundlePath(for path: String) -> String? {
@@ -161,9 +174,9 @@ final class ServerIconService {
     }
 
     private func resolveGitHubOrg(for server: MCPServerConfig) -> String? {
-        let packageArg = extractPackageArgument(from: server)
-        if let packageArg {
-            // Scoped npm package: `@scope/pkg[@version]`
+        let baseExecutable = URL(fileURLWithPath: server.command).lastPathComponent.lowercased()
+        if ShellCommandTokenizer.runnerExecutables.contains(baseExecutable),
+           let packageArg = ShellCommandTokenizer.extractTargetPackageOrScript(from: server.args) {
             if packageArg.hasPrefix("@"), let slash = packageArg.firstIndex(of: "/") {
                 let scope = String(packageArg[packageArg.index(after: packageArg.startIndex)..<slash]).lowercased()
                 if let mapped = Self.npmScopeToGitHubOrg[scope] {
@@ -175,54 +188,20 @@ final class ServerIconService {
             }
 
             let loweredPkg = packageArg.lowercased()
-            for (keyword, org) in Self.packageKeywordToGitHubOrg {
-                if loweredPkg.contains(keyword) {
-                    return org
-                }
-            }
-        }
-
-        let loweredName = "\(server.name) \(server.slug)".lowercased()
-        for (keyword, org) in Self.packageKeywordToGitHubOrg {
-            if loweredName.contains(keyword) {
+            for (keyword, org) in Self.packageKeywordToGitHubOrg where loweredPkg.contains(keyword) {
                 return org
             }
         }
 
-        return nil
-    }
-
-    private func extractPackageArgument(from server: MCPServerConfig) -> String? {
-        let baseExecutable = URL(fileURLWithPath: server.command).lastPathComponent.lowercased()
-        guard Self.runnerExecutables.contains(baseExecutable) else { return nil }
-
-        let flagsTakingValue: Set<String> = ["-p", "--package", "--from", "--with", "--python", "--directory", "-C"]
-        let subcommands: Set<String> = ["dlx", "exec", "run", "x", "tool"]
-
-        var index = 0
-        while index < server.args.count {
-            let arg = server.args[index]
-            if arg == "--" {
-                return index + 1 < server.args.count ? server.args[index + 1] : nil
-            }
-            if flagsTakingValue.contains(arg) {
-                index += 2
-                continue
-            }
-            if arg.hasPrefix("-") {
-                index += 1
-                continue
-            }
-            if subcommands.contains(arg.lowercased()) {
-                index += 1
-                continue
-            }
-            return arg
+        let loweredName = "\(server.name) \(server.slug)".lowercased()
+        for (keyword, org) in Self.packageKeywordToGitHubOrg where loweredName.contains(keyword) {
+            return org
         }
+
         return nil
     }
 
-    private func fetchGitHubAvatar(org: String) async -> NSImage? {
+    private func fetchGitHubAvatarData(org: String) async -> Data? {
         guard let encodedOrg = org.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               let url = URL(string: "https://github.com/\(encodedOrg).png?size=64") else {
             return nil
@@ -236,10 +215,10 @@ final class ServerIconService {
             let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode),
-                  let image = NSImage(data: data) else {
+                  NSImage(data: data) != nil else {
                 return nil
             }
-            return image
+            return data
         } catch {
             return nil
         }

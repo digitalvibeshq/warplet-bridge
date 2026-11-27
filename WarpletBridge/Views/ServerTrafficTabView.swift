@@ -9,12 +9,6 @@ struct ServerTrafficTabView: View {
     @State private var searchText = ""
     @State private var selectedEventID: UUID?
 
-    private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        return formatter
-    }()
-
     var body: some View {
         let events = serversStore.traffic(for: server.id)
         let filtered = filterEvents(events)
@@ -31,7 +25,7 @@ struct ServerTrafficTabView: View {
                         ForEach(filtered) { event in
                             TrafficEventRowView(
                                 event: event,
-                                timeString: Self.timeFormatter.string(from: event.timestamp),
+                                timeString: ViewFormatters.timeFormatter.string(from: event.timestamp),
                                 isExpanded: selectedEventID == event.id,
                                 onToggle: {
                                     withAnimation(.easeInOut(duration: 0.14)) {
@@ -55,28 +49,11 @@ struct ServerTrafficTabView: View {
 
     private func toolbar(totalCount: Int, visibleCount: Int) -> some View {
         HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                    .font(.caption)
-                TextField("Filter by tool, method, or client...", text: $searchText)
-                    .textFieldStyle(.plain)
-                    .font(.caption)
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                            .font(.caption)
-                    }
-                    .buttonStyle(.borderless)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
-            .frame(maxWidth: 260)
+            FilterSearchField(
+                placeholder: "Filter by tool, method, or client...",
+                text: $searchText,
+                maxWidth: 260
+            )
 
             Text(
                 searchText.isEmpty
@@ -217,15 +194,13 @@ private struct TrafficEventRowView: View {
 
                     payloadSection(
                         title: "Request (\(event.method))",
-                        json: event.requestJSON,
-                        copied: $copiedRequest
+                        json: event.requestJSON
                     )
 
                     if let responseJSON = event.responseJSON {
                         payloadSection(
                             title: "Response",
-                            json: responseJSON,
-                            copied: $copiedResponse
+                            json: responseJSON
                         )
                     }
                 }
@@ -244,25 +219,18 @@ private struct TrafficEventRowView: View {
         return .blue
     }
 
-    private func payloadSection(title: String, json: String, copied: Binding<Bool>) -> some View {
+    private func payloadSection(title: String, json: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button {
-                    copyToPasteboard(json)
-                    copied.wrappedValue = true
-                    Task {
-                        try? await Task.sleep(for: .seconds(1.5))
-                        copied.wrappedValue = false
-                    }
-                } label: {
-                    Label(copied.wrappedValue ? "Copied" : "Copy", systemImage: copied.wrappedValue ? "checkmark" : "doc.on.doc")
-                        .font(.caption2)
-                }
-                .buttonStyle(.borderless)
+                CopyActionButton(
+                    title: "Copy",
+                    controlSize: .mini,
+                    valueProvider: { json }
+                )
             }
 
             ScrollView {

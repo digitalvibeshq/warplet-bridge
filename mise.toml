@@ -5,4 +5,30 @@ run = "xcodebuild -project WarpletBridge.xcodeproj -scheme WarpletBridge -config
 [tasks.run]
 description = "Build and launch the app"
 depends = ["build"]
-run = "open .build/Build/Products/Debug/WarpletBridge.app"
+run = "open '.build/Build/Products/Debug/Warplet Bridge.app'"
+
+[tasks.test]
+description = "Run the unit test suite"
+run = "xcodebuild -project WarpletBridge.xcodeproj -scheme WarpletBridge -configuration Debug -destination 'platform=macOS' -derivedDataPath .build -quiet test"
+
+[tasks.lint]
+description = "Check architecture boundaries and ensure zero compiler warnings in project sources"
+run = """
+set -euo pipefail
+if rg -n 'import (AppKit|SwiftUI)' WarpletBridge/Models; then
+  echo 'ERROR: Models must not import AppKit or SwiftUI' >&2
+  exit 1
+fi
+if rg -n 'import AppKit' WarpletBridge/Stores; then
+  echo 'ERROR: Stores must not import AppKit' >&2
+  exit 1
+fi
+LOG=$(mktemp)
+trap 'rm -f "$LOG"' EXIT
+xcodebuild -project WarpletBridge.xcodeproj -scheme WarpletBridge -configuration Debug -destination 'platform=macOS' -derivedDataPath .build clean build-for-testing >"$LOG" 2>&1
+if rg -n '^.*/warplet-bridge/(WarpletBridge|WarpletBridgeTests)/.*: warning:' "$LOG"; then
+  echo 'ERROR: Compiler warnings detected in WarpletBridge sources' >&2
+  exit 1
+fi
+echo 'Lint passed: architecture boundaries clean, 0 warnings.'
+"""

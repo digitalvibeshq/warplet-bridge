@@ -156,40 +156,6 @@ extension AppPresentationMode {
     }
 }
 
-extension ServerDetailTab {
-    var displayLabel: String {
-        switch self {
-        case .overview: "Overview"
-        case .traffic: "Traffic"
-        case .logs: "Logs"
-        }
-    }
-}
-
-extension ClientConfigFormat {
-    var displayLabel: String {
-        switch self {
-        case .claudeCode: "Claude Code"
-        case .cursor: "Cursor"
-        case .vsCode: "VS Code"
-        case .curl: "curl"
-        }
-    }
-
-    var instructionText: String {
-        switch self {
-        case .claudeCode:
-            "Run this command in Terminal to register the server with Claude Code."
-        case .cursor:
-            "Add this entry to ~/.cursor/mcp.json."
-        case .vsCode:
-            "Add this entry to .vscode/mcp.json or your VS Code user mcp.json."
-        case .curl:
-            "Test the Streamable HTTP endpoint directly from Terminal."
-        }
-    }
-}
-
 /// Formats a process uptime relative to `now` (e.g. `12s`, `4m 18s`, `2h 15m`, `3d 4h`).
 func formatUptime(since startDate: Date, now: Date = Date()) -> String {
     let totalSeconds = max(0, Int(now.timeIntervalSince(startDate)))

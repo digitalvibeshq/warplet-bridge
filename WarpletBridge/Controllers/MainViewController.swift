@@ -40,7 +40,7 @@ final class MainViewController: NSSplitViewController {
         sidebarItem.maximumThickness = 360
         sidebarItem.canCollapse = false
 
-        let detailRoot = ServerLogView(
+        let detailRoot = ServerDetailView(
             onAddServer: { [weak self] in self?.presentAddServerSheet() },
             onImportServers: { [weak self] in self?.presentImportServersSheet() },
             onEditServer: { [weak self] server in self?.presentEditServerSheet(server) }

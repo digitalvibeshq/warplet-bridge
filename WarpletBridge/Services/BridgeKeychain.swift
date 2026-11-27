@@ -21,28 +21,6 @@ final class BridgeKeychain: Sendable {
             .replacingOccurrences(of: "=", with: "")
     }
 
-    /// Constant-time validation of an HTTP `Authorization: Bearer <token>` header value.
-    static func authorizationHeader(_ header: String?, matches expectedToken: String) -> Bool {
-        guard let header, header.hasPrefix("Bearer ") else {
-            return false
-        }
-        let provided = String(header.dropFirst("Bearer ".count))
-        return constantTimeEquals(provided, expectedToken)
-    }
-
-    static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
-        let lhsBytes = Array(lhs.utf8)
-        let rhsBytes = Array(rhs.utf8)
-        guard lhsBytes.count == rhsBytes.count else {
-            return false
-        }
-        var diff: UInt8 = 0
-        for (a, b) in zip(lhsBytes, rhsBytes) {
-            diff |= a ^ b
-        }
-        return diff == 0
-    }
-
     func loadToken() throws -> String? {
         try readSecret(account: Self.tokenAccount)
     }

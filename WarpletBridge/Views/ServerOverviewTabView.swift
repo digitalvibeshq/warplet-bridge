@@ -1,9 +1,8 @@
 import SwiftUI
 
-/// Overview tab displaying introspected MCP tools, resources, prompts, and an interactive "Try it" tool playground.
+/// Overview tab displaying introspected MCP tools, resources, prompts, and the interactive tool playground.
 struct ServerOverviewTabView: View {
     @Environment(ServersStore.self) private var serversStore
-    @Environment(BridgeStore.self) private var bridgeStore
 
     let server: MCPServerConfig
 
@@ -41,30 +40,12 @@ struct ServerOverviewTabView: View {
         let filteredTools = filterTools(capabilities.tools)
 
         return VStack(spacing: 0) {
-            // Toolbar
             HStack(spacing: 10) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                        .font(.caption)
-                    TextField("Filter tools...", text: $searchText)
-                        .textFieldStyle(.plain)
-                        .font(.caption)
-                    if !searchText.isEmpty {
-                        Button {
-                            searchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                                .font(.caption)
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
-                .frame(maxWidth: 240)
+                FilterSearchField(
+                    placeholder: "Filter tools...",
+                    text: $searchText,
+                    maxWidth: 240
+                )
 
                 capabilitySummaryText(capabilities: capabilities, filteredToolCount: filteredTools.count)
 
@@ -76,7 +57,7 @@ struct ServerOverviewTabView: View {
                 }
 
                 Button {
-                    serversStore.inspectServer(id: server.id)
+                    serversStore.inspectCapabilities(for: server.id)
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                         .font(.caption)
@@ -107,7 +88,7 @@ struct ServerOverviewTabView: View {
                                 systemImage: "wrench.and.screwdriver"
                             )
                             ForEach(filteredTools) { tool in
-                                ToolCardView(
+                                ToolPlaygroundCardView(
                                     serverID: server.id,
                                     tool: tool,
                                     isPlaygroundOpen: expandedToolName == tool.name,
@@ -211,7 +192,7 @@ struct ServerOverviewTabView: View {
                     .font(.caption)
                     .foregroundStyle(.red)
                 Button("Start Server") {
-                    serversStore.startServer(id: server.id, bridgePort: bridgeStore.port)
+                    serversStore.startServer(id: server.id)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -224,7 +205,7 @@ struct ServerOverviewTabView: View {
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                 Button("Start Server") {
-                    serversStore.startServer(id: server.id, bridgePort: bridgeStore.port)
+                    serversStore.startServer(id: server.id)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -259,7 +240,7 @@ struct ServerOverviewTabView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 420)
             Button("Retry Inspection") {
-                serversStore.inspectServer(id: server.id)
+                serversStore.inspectCapabilities(for: server.id)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -290,398 +271,6 @@ struct ServerOverviewTabView: View {
         return tools.filter { tool in
             tool.name.localizedCaseInsensitiveContains(query)
                 || (tool.description?.localizedCaseInsensitiveContains(query) ?? false)
-        }
-    }
-}
-
-// MARK: - Tool Card & Interactive Playground
-
-private struct ToolCardView: View {
-    @Environment(ServersStore.self) private var serversStore
-
-    let serverID: UUID
-    let tool: MCPToolInfo
-    let isPlaygroundOpen: Bool
-    let onTogglePlayground: () -> Void
-
-    @State private var fieldValues: [String: String] = [:]
-    @State private var boolValues: [String: Bool] = [:]
-    @State private var useRawJSON = false
-    @State private var rawArgumentsText = "{}"
-    @State private var isRunning = false
-    @State private var callResult: MCPToolCallResult?
-    @State private var callError: String?
-    @State private var showRawResult = false
-    @State private var copiedResult = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(tool.name)
-                        .font(.system(.callout, design: .monospaced).weight(.semibold))
-                        .textSelection(.enabled)
-
-                    if let description = tool.description {
-                        Text(description)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-
-                Spacer(minLength: 8)
-
-                Button {
-                    if !isPlaygroundOpen {
-                        seedDefaultValuesIfNeeded()
-                    }
-                    onTogglePlayground()
-                } label: {
-                    Label(isPlaygroundOpen ? "Close" : "Try it", systemImage: isPlaygroundOpen ? "chevron.up" : "play.fill")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
-            // Readable schema parameters
-            if !tool.properties.isEmpty && !isPlaygroundOpen {
-                schemaSummaryList
-            }
-
-            // Inline interactive playground
-            if isPlaygroundOpen {
-                Divider()
-                playgroundSection
-            }
-        }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.65))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(
-                    isPlaygroundOpen ? Color.accentColor.opacity(0.45) : Color.secondary.opacity(0.18),
-                    lineWidth: 1
-                )
-        )
-    }
-
-    private var schemaSummaryList: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ForEach(tool.properties) { prop in
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(prop.name)
-                        .font(.caption.monospaced().weight(.medium))
-                    Text(prop.rawType)
-                        .font(.caption2.monospaced())
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
-                        .foregroundStyle(.secondary)
-                    if prop.isRequired {
-                        Text("required")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.orange)
-                    }
-                    if let desc = prop.description, !desc.isEmpty {
-                        Text(desc)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                }
-            }
-        }
-        .padding(.top, 2)
-    }
-
-    private var playgroundSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Arguments")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if !tool.properties.isEmpty {
-                    Toggle("Raw JSON", isOn: $useRawJSON)
-                        .toggleStyle(.checkbox)
-                        .font(.caption2)
-                        .onChange(of: useRawJSON) { _, isRaw in
-                            if isRaw {
-                                rawArgumentsText = buildArgumentsJSON()
-                            }
-                        }
-                }
-            }
-
-            if tool.properties.isEmpty {
-                Text("This tool takes no arguments.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if useRawJSON {
-                TextEditor(text: $rawArgumentsText)
-                    .font(.caption.monospaced())
-                    .frame(minHeight: 72, maxHeight: 140)
-                    .padding(4)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .strokeBorder(Color.secondary.opacity(0.2), lineWidth: 1)
-                    )
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(tool.properties) { prop in
-                        propertyInputRow(prop)
-                    }
-                }
-            }
-
-            HStack(spacing: 8) {
-                Button {
-                    runTool()
-                } label: {
-                    if isRunning {
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.mini)
-                            Text("Running...")
-                        }
-                    } else {
-                        Label("Run Tool", systemImage: "play.fill")
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(isRunning)
-
-                if let result = callResult {
-                    HStack(spacing: 6) {
-                        Image(systemName: result.isError ? "xmark.circle.fill" : "checkmark.circle.fill")
-                            .foregroundStyle(result.isError ? .red : .green)
-                        Text("\(result.durationMs) ms")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Spacer()
-
-                if callResult != nil {
-                    Toggle("Raw JSON", isOn: $showRawResult)
-                        .toggleStyle(.checkbox)
-                        .font(.caption2)
-
-                    Button {
-                        if let result = callResult {
-                            copyToPasteboard(showRawResult ? result.rawJSON : result.textContent)
-                            copiedResult = true
-                            Task {
-                                try? await Task.sleep(for: .seconds(1.5))
-                                copiedResult = false
-                            }
-                        }
-                    } label: {
-                        Label(copiedResult ? "Copied" : "Copy", systemImage: copiedResult ? "checkmark" : "doc.on.doc")
-                            .font(.caption2)
-                    }
-                    .buttonStyle(.borderless)
-                }
-            }
-
-            if let callError {
-                Text(callError)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
-            }
-
-            if let result = callResult {
-                ScrollView {
-                    Text(showRawResult ? result.rawJSON : result.textContent)
-                        .font(.caption.monospaced())
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                        .padding(8)
-                }
-                .frame(minHeight: 44, maxHeight: 220)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(Color(nsColor: .textBackgroundColor))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(
-                            result.isError ? Color.red.opacity(0.4) : Color.secondary.opacity(0.2),
-                            lineWidth: 1
-                        )
-                )
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func propertyInputRow(_ prop: MCPToolSchemaProperty) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 5) {
-                Text(prop.name)
-                    .font(.caption.monospaced().weight(.medium))
-                Text(prop.rawType)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                if prop.isRequired {
-                    Text("required")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.orange)
-                }
-            }
-
-            if let enumValues = prop.enumValues, !enumValues.isEmpty {
-                Picker(prop.name, selection: bindingForString(prop.name, defaultValue: prop.defaultValue ?? enumValues[0])) {
-                    if !prop.isRequired {
-                        Text("(none)").tag("")
-                    }
-                    ForEach(enumValues, id: \.self) { option in
-                        Text(option).tag(option)
-                    }
-                }
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(maxWidth: 260, alignment: .leading)
-            } else if prop.type == .boolean {
-                Toggle(prop.description ?? prop.name, isOn: bindingForBool(prop.name))
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .font(.caption)
-            } else {
-                TextField(
-                    placeholder(for: prop),
-                    text: bindingForString(prop.name, defaultValue: prop.defaultValue ?? "")
-                )
-                .textFieldStyle(.roundedBorder)
-                .font(.caption.monospaced())
-                .controlSize(.small)
-            }
-
-            if prop.type != .boolean, let desc = prop.description, !desc.isEmpty {
-                Text(desc)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private func placeholder(for prop: MCPToolSchemaProperty) -> String {
-        switch prop.type {
-        case .array: "[...]"
-        case .object: "{...}"
-        case .integer: "0"
-        case .number: "0.0"
-        default: prop.defaultValue ?? prop.rawType
-        }
-    }
-
-    private func bindingForString(_ key: String, defaultValue: String) -> Binding<String> {
-        Binding(
-            get: { fieldValues[key] ?? defaultValue },
-            set: { fieldValues[key] = $0 }
-        )
-    }
-
-    private func bindingForBool(_ key: String) -> Binding<Bool> {
-        Binding(
-            get: { boolValues[key] ?? false },
-            set: { boolValues[key] = $0 }
-        )
-    }
-
-    private func seedDefaultValuesIfNeeded() {
-        for prop in tool.properties {
-            if prop.type == .boolean {
-                if boolValues[prop.name] == nil {
-                    boolValues[prop.name] = (prop.defaultValue?.lowercased() == "true")
-                }
-            } else if fieldValues[prop.name] == nil {
-                if let def = prop.defaultValue {
-                    fieldValues[prop.name] = def
-                } else if prop.isRequired, let firstEnum = prop.enumValues?.first {
-                    fieldValues[prop.name] = firstEnum
-                }
-            }
-        }
-    }
-
-    private func buildArgumentsJSON() -> String {
-        var object: [String: Any] = [:]
-        for prop in tool.properties {
-            if prop.type == .boolean {
-                if let val = boolValues[prop.name] {
-                    if prop.isRequired || val {
-                        object[prop.name] = val
-                    }
-                }
-                continue
-            }
-
-            let raw = (fieldValues[prop.name] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if raw.isEmpty {
-                continue
-            }
-
-            switch prop.type {
-            case .integer:
-                if let intVal = Int64(raw) {
-                    object[prop.name] = intVal
-                } else {
-                    object[prop.name] = raw
-                }
-            case .number:
-                if let dblVal = Double(raw) {
-                    object[prop.name] = dblVal
-                } else {
-                    object[prop.name] = raw
-                }
-            case .array, .object:
-                if let data = raw.data(using: .utf8),
-                   let parsed = try? JSONSerialization.jsonObject(with: data) {
-                    object[prop.name] = parsed
-                } else {
-                    object[prop.name] = raw
-                }
-            case .string, .boolean, .unknown:
-                object[prop.name] = raw
-            }
-        }
-
-        guard let data = try? JSONSerialization.data(
-            withJSONObject: object,
-            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        ),
-        let text = String(data: data, encoding: .utf8) else {
-            return "{}"
-        }
-        return text
-    }
-
-    private func runTool() {
-        let argsJSON = useRawJSON ? rawArgumentsText : buildArgumentsJSON()
-        isRunning = true
-        callError = nil
-        Task {
-            do {
-                let result = try await serversStore.callTool(
-                    serverID: serverID,
-                    toolName: tool.name,
-                    argumentsJSON: argsJSON
-                )
-                callResult = result
-            } catch {
-                callError = error.localizedDescription
-            }
-            isRunning = false
         }
     }
 }

@@ -82,21 +82,21 @@ struct ServerSidebarView: View {
                 ServerRowView(
                     server: server,
                     status: serversStore.status(for: server.id),
-                    icon: serversStore.icon(for: server.id),
+                    iconData: serversStore.iconData(for: server.id),
                     toolCount: serversStore.capabilities(for: server.id)?.tools.count,
                     isInspecting: serversStore.isInspecting(serverID: server.id),
-                    callsPerMinute: serversStore.callsPerMinute(for: server.id, at: context.date),
+                    callsPerMinute: serversStore.recentCallsPerMinute(for: server.id, now: context.date),
                     crashCount: serversStore.crashCount(for: server.id),
                     isRestarting: serversStore.restartingAt(for: server.id) != nil,
-                    onToggle: { serversStore.toggleServer(id: server.id, bridgePort: bridgeStore.port) }
+                    onToggle: { serversStore.toggleServer(id: server.id) }
                 )
                 .tag(server.id)
                 .contextMenu {
                     if serversStore.status(for: server.id).isActive {
                         Button("Stop") { serversStore.stopServer(id: server.id) }
-                        Button("Restart") { serversStore.restartServer(id: server.id, bridgePort: bridgeStore.port) }
+                        Button("Restart") { serversStore.restartServer(id: server.id) }
                     } else {
-                        Button("Start") { serversStore.startServer(id: server.id, bridgePort: bridgeStore.port) }
+                        Button("Start") { serversStore.startServer(id: server.id) }
                     }
                     Divider()
                     Button("Edit...") { onEditServer(server) }
@@ -152,7 +152,7 @@ struct ServerSidebarView: View {
 private struct ServerRowView: View {
     let server: MCPServerConfig
     let status: ServerStatus
-    let icon: NSImage?
+    let iconData: Data?
     let toolCount: Int?
     let isInspecting: Bool
     let callsPerMinute: Int
@@ -161,6 +161,10 @@ private struct ServerRowView: View {
     let onToggle: () -> Void
 
     @State private var isHovering = false
+
+    private var iconImage: NSImage? {
+        iconData.flatMap(NSImage.init(data:))
+    }
 
     var body: some View {
         HStack(spacing: 9) {
@@ -213,7 +217,7 @@ private struct ServerRowView: View {
 
     private var iconBadge: some View {
         ZStack(alignment: .bottomTrailing) {
-            if let icon {
+            if let icon = iconImage {
                 Image(nsImage: icon)
                     .resizable()
                     .interpolation(.high)

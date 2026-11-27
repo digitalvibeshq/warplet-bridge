@@ -1,42 +1,25 @@
-import AppKit
 import Foundation
 import Observation
 
-/// `@Observable @MainActor` store owning configured MCP servers, per-server status,
-/// introspected capabilities, live traffic, connected client sessions, crash resilience, and icons.
+/// `@Observable @MainActor` store owning configured MCP servers and their per-server `ServerRuntime` objects.
 @MainActor
 @Observable
 final class ServersStore {
-    private static let maxLogEntriesPerServer = 2000
-    private static let maxTrafficEventsPerServer = 500
-    private static let maxAutoRestartAttempts = 5
-    private static let crashWindowSeconds: TimeInterval = 180
-
     private(set) var servers: [MCPServerConfig]
     var selectedServerID: UUID?
-    private(set) var statuses: [UUID: ServerStatus] = [:]
-    private(set) var logsByServer: [UUID: [LogEntry]] = [:]
-    private(set) var capabilitiesByServer: [UUID: MCPServerCapabilitiesSnapshot] = [:]
-    private(set) var inspectingServerIDs: Set<UUID> = []
-    private(set) var trafficByServer: [UUID: [MCPTrafficEvent]] = [:]
-    private(set) var sessionsByServer: [UUID: [MCPClientSession]] = [:]
-    private(set) var crashCountsByServer: [UUID: Int] = [:]
-    private(set) var restartingAtByServer: [UUID: Date] = [:]
-    private(set) var iconsByServer: [UUID: NSImage] = [:]
     private(set) var firstLaunchDiscovered: [DiscoveredMCPServer] = []
     private(set) var isScanningFirstLaunch = false
     private(set) var hasScannedFirstLaunch = false
     private(set) var saveError: String?
+
+    /// Per-server observable runtime objects (not mutated on hot log/traffic ticks, only on server add/remove).
+    private var runtimes: [UUID: ServerRuntime] = [:]
 
     @ObservationIgnored private let configFile: ServerConfigFile
     @ObservationIgnored private let processManager: MCPProcessManager
     @ObservationIgnored private let configImporter: MCPConfigImporter
     @ObservationIgnored private let iconService: ServerIconService
     @ObservationIgnored private let crashNotifier: CrashNotificationService
-    @ObservationIgnored private var lastBridgePort: Int = BridgeURL.defaultPort
-    @ObservationIgnored private var recentCrashTimestamps: [UUID: [Date]] = [:]
-    @ObservationIgnored private var restartTasks: [UUID: Task<Void, Never>] = [:]
-    @ObservationIgnored private var inspectTasks: [UUID: Task<Void, Never>] = [:]
 
     init(
         configFile: ServerConfigFile,
@@ -55,23 +38,38 @@ final class ServersStore {
         self.servers = loadedServers
         self.selectedServerID = loadedServers.first?.id
 
+        for server in loadedServers {
+            runtimes[server.id] = ServerRuntime()
+        }
+
         self.processManager.onLog = { [weak self] serverID, entry in
-            self?.appendLog(entry, for: serverID)
+            self?.runtime(for: serverID).enqueueLog(entry)
         }
         self.processManager.onStatusChange = { [weak self] serverID, status in
             self?.handleStatusChange(status, for: serverID)
         }
         self.processManager.onSessionsChange = { [weak self] serverID, sessions in
-            self?.sessionsByServer[serverID] = sessions
+            self?.runtime(for: serverID).sessions = sessions
         }
         self.processManager.onTrafficEvent = { [weak self] serverID, event in
-            self?.appendTrafficEvent(event, for: serverID)
+            self?.runtime(for: serverID).appendTrafficEvent(event)
         }
         self.processManager.onUnexpectedCrash = { [weak self] serverID, reasonText in
             self?.handleUnexpectedCrash(serverID: serverID, reasonText: reasonText)
         }
 
         preloadIcons(for: loadedServers)
+    }
+
+    // MARK: - Per-Server Runtime Access
+
+    func runtime(for serverID: UUID) -> ServerRuntime {
+        if let existing = runtimes[serverID] {
+            return existing
+        }
+        let created = ServerRuntime()
+        runtimes[serverID] = created
+        return created
     }
 
     // MARK: - Derived State
@@ -82,7 +80,7 @@ final class ServersStore {
     }
 
     var runningServerCount: Int {
-        servers.filter { status(for: $0.id).isRunning }.count
+        servers.filter { runtime(for: $0.id).status.isRunning }.count
     }
 
     /// Unique external client names connected across all running servers (for the sidebar footer).
@@ -90,10 +88,9 @@ final class ServersStore {
         var seen: Set<String> = []
         var names: [String] = []
         for server in servers {
-            for session in sessions(for: server.id) {
-                let name = session.clientName
-                if seen.insert(name).inserted {
-                    names.append(name)
+            for session in runtime(for: server.id).sessions {
+                if seen.insert(session.clientName).inserted {
+                    names.append(session.clientName)
                 }
             }
         }
@@ -101,158 +98,249 @@ final class ServersStore {
     }
 
     func status(for serverID: UUID) -> ServerStatus {
-        statuses[serverID] ?? .stopped
+        runtime(for: serverID).status
     }
 
     func logs(for serverID: UUID) -> [LogEntry] {
-        logsByServer[serverID] ?? []
+        runtime(for: serverID).logs
     }
 
     func capabilities(for serverID: UUID) -> MCPServerCapabilitiesSnapshot? {
-        capabilitiesByServer[serverID]
+        runtime(for: serverID).capabilities
     }
 
     func isInspecting(serverID: UUID) -> Bool {
-        inspectingServerIDs.contains(serverID)
+        runtime(for: serverID).isInspecting
     }
 
     func traffic(for serverID: UUID) -> [MCPTrafficEvent] {
-        trafficByServer[serverID] ?? []
+        runtime(for: serverID).traffic
     }
 
     func sessions(for serverID: UUID) -> [MCPClientSession] {
-        sessionsByServer[serverID] ?? []
+        runtime(for: serverID).sessions
     }
 
     func crashCount(for serverID: UUID) -> Int {
-        crashCountsByServer[serverID] ?? 0
+        runtime(for: serverID).crashCount
     }
 
     func restartingAt(for serverID: UUID) -> Date? {
-        restartingAtByServer[serverID]
+        runtime(for: serverID).restartingAt
     }
 
-    func icon(for serverID: UUID) -> NSImage? {
-        iconsByServer[serverID]
+    func iconData(for serverID: UUID) -> Data? {
+        runtime(for: serverID).iconData
     }
 
-    func callsPerMinute(for serverID: UUID, at now: Date = Date()) -> Int {
-        guard let events = trafficByServer[serverID], !events.isEmpty else { return 0 }
-        let cutoff = now.addingTimeInterval(-60)
-        var count = 0
-        for event in events {
-            if event.timestamp >= cutoff {
-                count += 1
-            } else {
-                break
-            }
-        }
-        return count
+    func recentCallsPerMinute(for serverID: UUID, now: Date = Date()) -> Int {
+        runtime(for: serverID).recentCallsPerMinute(now: now)
     }
 
+    /// Returns a point-in-time list of server configs and runtime statuses for the HTTP router.
     func snapshotEntries() -> [BridgeRoutingSnapshot.Server] {
         servers.map { server in
             BridgeRoutingSnapshot.Server(config: server, status: status(for: server.id))
         }
     }
 
-    // MARK: - Lifecycle
+    // MARK: - CRUD
 
-    func startAutoStartServers(bridgePort: Int) {
-        lastBridgePort = bridgePort
-        Task {
-            await processManager.warmShellEnvironment()
-            for server in servers where server.autoStart {
-                startServer(id: server.id, bridgePort: bridgePort)
+    func addServer(_ server: MCPServerConfig) {
+        var copy = server
+        copy.slug = uniqueSlug(for: copy.slug.isEmpty ? copy.name : copy.slug, excluding: nil)
+        servers.append(copy)
+        runtimes[copy.id] = ServerRuntime()
+        selectedServerID = copy.id
+        persistServers()
+        loadIcon(for: copy)
+    }
+
+    func updateServer(_ server: MCPServerConfig) {
+        guard let index = servers.firstIndex(where: { $0.id == server.id }) else { return }
+        var updated = server
+        updated.slug = uniqueSlug(for: updated.slug.isEmpty ? updated.name : updated.slug, excluding: updated.id)
+        let previous = servers[index]
+        servers[index] = updated
+        persistServers()
+
+        let iconInputsChanged = previous.command != updated.command
+            || previous.args != updated.args
+            || previous.name != updated.name
+        if iconInputsChanged {
+            runtime(for: updated.id).iconData = nil
+            loadIcon(for: updated)
+        }
+
+        let launchSettingsChanged = previous.command != updated.command
+            || previous.args != updated.args
+            || previous.environment != updated.environment
+            || previous.workingDirectory != updated.workingDirectory
+
+        if launchSettingsChanged, runtime(for: updated.id).status.isActive {
+            restartServer(id: updated.id)
+        }
+    }
+
+    func deleteServer(id: UUID) {
+        if let rt = runtimes[id] {
+            rt.cancelTasks()
+        }
+        processManager.stop(serverID: id)
+        servers.removeAll { $0.id == id }
+        runtimes.removeValue(forKey: id)
+        if selectedServerID == id {
+            selectedServerID = servers.first?.id
+        }
+        persistServers()
+    }
+
+    func clearLogs(for serverID: UUID) {
+        runtime(for: serverID).clearLogs()
+    }
+
+    func clearTraffic(for serverID: UUID) {
+        runtime(for: serverID).clearTraffic()
+    }
+
+    // MARK: - Process Lifecycle
+
+    func startAutoStartServers() {
+        for server in servers where server.autoStart {
+            startServer(id: server.id)
+        }
+    }
+
+    func startServer(id: UUID) {
+        guard let server = servers.first(where: { $0.id == id }) else { return }
+        let rt = runtime(for: id)
+        rt.restartTask?.cancel()
+        rt.restartTask = nil
+        rt.restartingAt = nil
+        rt.resetCrashStreak()
+        processManager.start(server: server)
+    }
+
+    func stopServer(id: UUID) {
+        let rt = runtime(for: id)
+        rt.cancelTasks()
+        rt.capabilities = nil
+        processManager.stop(serverID: id)
+    }
+
+    func toggleServer(id: UUID) {
+        let rt = runtime(for: id)
+        if rt.status.isActive || rt.restartingAt != nil {
+            stopServer(id: id)
+        } else {
+            startServer(id: id)
+        }
+    }
+
+    func restartServer(id: UUID) {
+        guard let server = servers.first(where: { $0.id == id }) else { return }
+        let rt = runtime(for: id)
+        rt.cancelTasks()
+        rt.resetCrashStreak()
+        rt.capabilities = nil
+        processManager.stop(serverID: id)
+        processManager.start(server: server)
+    }
+
+    func startAllServers() {
+        for server in servers where !runtime(for: server.id).status.isActive {
+            startServer(id: server.id)
+        }
+    }
+
+    func stopAllServers() {
+        for server in servers {
+            let rt = runtime(for: server.id)
+            rt.cancelTasks()
+            rt.capabilities = nil
+            if rt.status.isActive {
+                processManager.stop(serverID: server.id)
             }
         }
     }
 
-    func shutdownAll() {
-        for task in restartTasks.values { task.cancel() }
-        restartTasks.removeAll()
-        for task in inspectTasks.values { task.cancel() }
-        inspectTasks.removeAll()
-        processManager.stopAllSynchronously()
-    }
-
-    // MARK: - Runtime Check, Introspection & Import
-
-    func resolveExecutable(_ command: String) async -> ExecutableLookup {
-        await processManager.resolveExecutable(command)
-    }
-
-    func discoverImportableServers() async -> [DiscoveredMCPServer] {
-        await configImporter.discoverAll()
-    }
-
-    func scanForFirstLaunchIfNeeded() {
-        guard servers.isEmpty, !hasScannedFirstLaunch, !isScanningFirstLaunch else { return }
-        isScanningFirstLaunch = true
-        Task {
-            let discovered = await configImporter.discoverAll()
-            firstLaunchDiscovered = discovered
-            isScanningFirstLaunch = false
-            hasScannedFirstLaunch = true
+    func stopAllSync() {
+        for rt in runtimes.values {
+            rt.cancelTasks()
         }
+        processManager.stopAllSync()
     }
 
-    func inspectServer(id: UUID) {
-        guard status(for: id).isRunning else { return }
-        inspectTasks[id]?.cancel()
-        inspectingServerIDs.insert(id)
-        inspectTasks[id] = Task { [weak self] in
-            guard let self else { return }
-            let snapshot = await self.processManager.inspectCapabilities(serverID: id)
+    // MARK: - Introspection & Tool Playground
+
+    func inspectCapabilities(for serverID: UUID) {
+        let rt = runtime(for: serverID)
+        guard rt.status.isRunning else { return }
+        rt.inspectTask?.cancel()
+        rt.isInspecting = true
+
+        rt.inspectTask = Task { @MainActor [weak self, weak rt] in
+            guard let self, let rt else { return }
+            let snapshot = await self.processManager.inspectCapabilities(serverID: serverID)
             guard !Task.isCancelled else { return }
-            self.inspectingServerIDs.remove(id)
-            if self.status(for: id).isRunning {
-                self.capabilitiesByServer[id] = snapshot
-            }
+            rt.isInspecting = false
+            rt.capabilities = snapshot
+            rt.inspectTask = nil
         }
     }
 
     func callTool(
         serverID: UUID,
         toolName: String,
-        argumentsJSON: String
-    ) async throws -> MCPToolCallResult {
-        try await processManager.callTool(
+        argumentsJSON: [String: Any]
+    ) async -> MCPToolCallResult {
+        await processManager.callTool(
             serverID: serverID,
             toolName: toolName,
             argumentsJSON: argumentsJSON
         )
     }
 
-    /// Returns an existing configured server that matches `parsed` by command+args or slug.
-    func matchingExistingServer(for parsed: ParsedMCPServer) -> MCPServerConfig? {
-        let normalizedCommand = parsed.command.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let byCommand = servers.first(where: {
-            $0.command.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedCommand
-                && $0.args == parsed.args
-        }) {
-            return byCommand
-        }
-        let slug = MCPServerConfig.makeSlug(from: parsed.slug.isEmpty ? parsed.name : parsed.slug)
-        if !slug.isEmpty, let bySlug = servers.first(where: { $0.slug == slug }) {
-            return bySlug
-        }
-        return nil
+    // MARK: - Config Discovery & Import
+
+    func discoverLocalConfigs() async -> [DiscoveredMCPServer] {
+        await configImporter.discoverAll()
     }
 
+    func discoverImportableServers() async -> [DiscoveredMCPServer] {
+        await discoverLocalConfigs()
+    }
+
+    /// Returns an existing configured server that matches `parsed` by slug or command line, if any.
+    func matchingExistingServer(for parsed: ParsedMCPServer) -> MCPServerConfig? {
+        let normalizedSlug = MCPServerConfig.makeSlug(from: parsed.slug.isEmpty ? parsed.name : parsed.slug)
+        return servers.first { existing in
+            existing.slug == normalizedSlug
+                || (existing.command == parsed.command && existing.args == parsed.args)
+        }
+    }
+
+    func scanForFirstLaunchIfNeeded() {
+        guard servers.isEmpty, !hasScannedFirstLaunch, !isScanningFirstLaunch else { return }
+        isScanningFirstLaunch = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let discovered = await self.discoverLocalConfigs()
+            self.firstLaunchDiscovered = discovered
+            self.isScanningFirstLaunch = false
+            self.hasScannedFirstLaunch = true
+        }
+    }
+
+    @discardableResult
     func importServers(
         _ parsedServers: [ParsedMCPServer],
-        startImmediately: Bool = false,
-        bridgePort: Int = BridgeURL.defaultPort
-    ) {
-        guard !parsedServers.isEmpty else { return }
-        lastBridgePort = bridgePort
-        var addedConfigs: [MCPServerConfig] = []
-
+        startImmediately: Bool = false
+    ) -> [MCPServerConfig] {
+        var added: [MCPServerConfig] = []
         for parsed in parsedServers {
-            let slug = uniqueSlug(for: parsed.slug.isEmpty ? parsed.name : parsed.slug)
+            let slug = uniqueSlug(for: parsed.slug.isEmpty ? parsed.name : parsed.slug, excluding: nil)
             let config = MCPServerConfig(
-                id: UUID(),
                 slug: slug,
                 name: parsed.name.isEmpty ? slug : parsed.name,
                 command: parsed.command,
@@ -262,274 +350,137 @@ final class ServersStore {
                 autoStart: true
             )
             servers.append(config)
-            addedConfigs.append(config)
+            runtimes[config.id] = ServerRuntime()
+            added.append(config)
         }
 
-        if let firstAdded = addedConfigs.first {
-            selectedServerID = firstAdded.id
+        if let first = added.first {
+            selectedServerID = first.id
         }
+
         persistServers()
-        preloadIcons(for: addedConfigs)
+        preloadIcons(for: added)
 
         if startImmediately {
-            for config in addedConfigs {
-                startServer(id: config.id, bridgePort: bridgePort)
+            for config in added {
+                startServer(id: config.id)
             }
         }
+        return added
     }
 
-    // MARK: - CRUD
-
-    func addServer(_ config: MCPServerConfig) {
-        var normalized = config
-        normalized.slug = uniqueSlug(for: normalized.slug.isEmpty ? normalized.name : normalized.slug)
-        servers.append(normalized)
-        selectedServerID = normalized.id
-        persistServers()
-        preloadIcons(for: [normalized])
-    }
-
-    func updateServer(_ updated: MCPServerConfig, bridgePort: Int) {
-        guard let index = servers.firstIndex(where: { $0.id == updated.id }) else { return }
-        lastBridgePort = bridgePort
-        let previous = servers[index]
-        let wasActive = status(for: updated.id).isActive
-
-        var normalized = updated
-        normalized.slug = uniqueSlug(
-            for: normalized.slug.isEmpty ? normalized.name : normalized.slug,
-            excluding: updated.id
-        )
-        servers[index] = normalized
-        persistServers()
-
-        let runtimeChanged = previous.command != normalized.command
-            || previous.args != normalized.args
-            || previous.environment != normalized.environment
-            || previous.workingDirectory != normalized.workingDirectory
-
-        if runtimeChanged {
-            iconsByServer.removeValue(forKey: normalized.id)
-            preloadIcons(for: [normalized])
-        }
-
-        if wasActive && runtimeChanged {
-            startServer(id: normalized.id, bridgePort: bridgePort)
-        }
-    }
-
-    func deleteServer(id: UUID) {
-        cancelScheduledRestart(for: id)
-        inspectTasks.removeValue(forKey: id)?.cancel()
-        processManager.stop(serverID: id)
-        servers.removeAll { $0.id == id }
-        statuses.removeValue(forKey: id)
-        logsByServer.removeValue(forKey: id)
-        capabilitiesByServer.removeValue(forKey: id)
-        inspectingServerIDs.remove(id)
-        trafficByServer.removeValue(forKey: id)
-        sessionsByServer.removeValue(forKey: id)
-        crashCountsByServer.removeValue(forKey: id)
-        restartingAtByServer.removeValue(forKey: id)
-        recentCrashTimestamps.removeValue(forKey: id)
-        iconsByServer.removeValue(forKey: id)
-        if selectedServerID == id {
-            selectedServerID = servers.first?.id
-        }
-        persistServers()
-    }
-
-    func uniqueSlug(for candidate: String, excluding excludedID: UUID? = nil) -> String {
-        let base = MCPServerConfig.makeSlug(from: candidate)
-        let root = base.isEmpty ? "server" : base
-        let existingSlugs = Set(servers.filter { $0.id != excludedID }.map(\.slug))
-        if !existingSlugs.contains(root) {
-            return root
-        }
-        var suffix = 2
-        while existingSlugs.contains("\(root)-\(suffix)") {
-            suffix += 1
-        }
-        return "\(root)-\(suffix)"
-    }
-
-    // MARK: - Process Control
-
-    func startServer(id: UUID, bridgePort: Int) {
-        lastBridgePort = bridgePort
-        cancelScheduledRestart(for: id)
-        guard let server = servers.first(where: { $0.id == id }) else { return }
-        Task {
-            await processManager.start(server: server, bridgePort: bridgePort)
-        }
-    }
-
-    func stopServer(id: UUID) {
-        cancelScheduledRestart(for: id)
-        inspectTasks.removeValue(forKey: id)?.cancel()
-        inspectingServerIDs.remove(id)
-        processManager.stop(serverID: id)
-    }
-
-    func toggleServer(id: UUID, bridgePort: Int) {
-        if status(for: id).isActive || restartingAtByServer[id] != nil {
-            stopServer(id: id)
-        } else {
-            crashCountsByServer[id] = 0
-            recentCrashTimestamps[id] = []
-            startServer(id: id, bridgePort: bridgePort)
-        }
-    }
-
-    func restartServer(id: UUID, bridgePort: Int) {
-        crashCountsByServer[id] = 0
-        recentCrashTimestamps[id] = []
-        startServer(id: id, bridgePort: bridgePort)
-    }
-
-    func clearLogs(for serverID: UUID) {
-        logsByServer[serverID] = []
-    }
-
-    func clearTraffic(for serverID: UUID) {
-        trafficByServer[serverID] = []
-    }
-
-    // MARK: - Private
+    // MARK: - Status, Crash Resilience & Icons
 
     private func handleStatusChange(_ status: ServerStatus, for serverID: UUID) {
-        statuses[serverID] = status
+        let rt = runtime(for: serverID)
+        rt.status = status
 
         switch status {
         case .running:
-            restartingAtByServer.removeValue(forKey: serverID)
-            scheduleIntrospection(for: serverID)
-        case .stopped, .stopping, .failed:
-            inspectTasks.removeValue(forKey: serverID)?.cancel()
-            inspectingServerIDs.remove(serverID)
-            sessionsByServer[serverID] = []
-        case .starting:
-            restartingAtByServer.removeValue(forKey: serverID)
-        }
-    }
-
-    private func scheduleIntrospection(for serverID: UUID) {
-        inspectTasks[serverID]?.cancel()
-        inspectingServerIDs.insert(serverID)
-        inspectTasks[serverID] = Task { [weak self] in
-            // Brief settle window for node/uvx/native processes before sending initialize + tools/list.
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled, let self, self.status(for: serverID).isRunning else {
-                self?.inspectingServerIDs.remove(serverID)
-                return
+            rt.restartingAt = nil
+            rt.inspectTask?.cancel()
+            rt.inspectTask = Task { @MainActor [weak self, weak rt] in
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, let self, let rt, rt.status.isRunning else { return }
+                self.inspectCapabilities(for: serverID)
             }
-            let snapshot = await self.processManager.inspectCapabilities(serverID: serverID)
-            guard !Task.isCancelled else { return }
-            self.inspectingServerIDs.remove(serverID)
-            if self.status(for: serverID).isRunning {
-                self.capabilitiesByServer[serverID] = snapshot
-            }
+        case .stopped, .failed:
+            rt.inspectTask?.cancel()
+            rt.inspectTask = nil
+            rt.isInspecting = false
+        case .starting, .stopping:
+            break
         }
     }
 
     private func handleUnexpectedCrash(serverID: UUID, reasonText: String) {
         guard let server = servers.first(where: { $0.id == serverID }) else { return }
+        let rt = runtime(for: serverID)
 
-        let now = Date()
-        crashCountsByServer[serverID, default: 0] += 1
-
-        var recent = (recentCrashTimestamps[serverID] ?? []).filter {
-            now.timeIntervalSince($0) <= Self.crashWindowSeconds
-        }
-        recent.append(now)
-        recentCrashTimestamps[serverID] = recent
-
-        let attempt = recent.count
-        if attempt <= Self.maxAutoRestartAttempts {
-            let delaySeconds = min(32, 1 << attempt) // 2s, 4s, 8s, 16s, 32s
-            restartingAtByServer[serverID] = now.addingTimeInterval(TimeInterval(delaySeconds))
-            appendLog(
-                LogEntry(
-                    stream: .system,
-                    message: "Auto-restarting in \(delaySeconds)s (attempt \(attempt) of \(Self.maxAutoRestartAttempts))..."
-                ),
-                for: serverID
-            )
+        switch rt.recordCrash(at: Date()) {
+        case .giveUp(let attempts):
+            rt.restartingAt = nil
+            rt.enqueueLog(LogEntry(
+                stream: .system,
+                message: "Auto-restart paused after \(attempts) rapid crashes. Click Start to retry."
+            ))
             crashNotifier.notifyCrash(
                 serverName: server.name,
-                reason: "Exited unexpectedly (\(reasonText))",
+                reason: reasonText,
+                restartDelaySeconds: nil
+            )
+
+        case .retry(let delaySeconds, let attempt, let maxAttempts):
+            let targetDate = Date().addingTimeInterval(TimeInterval(delaySeconds))
+            rt.restartingAt = targetDate
+            rt.enqueueLog(LogEntry(
+                stream: .system,
+                message: "Restarting in \(delaySeconds)s (attempt \(attempt) of \(maxAttempts))..."
+            ))
+
+            crashNotifier.notifyCrash(
+                serverName: server.name,
+                reason: reasonText,
                 restartDelaySeconds: delaySeconds
             )
 
-            restartTasks[serverID]?.cancel()
-            restartTasks[serverID] = Task { [weak self] in
+            rt.restartTask?.cancel()
+            rt.restartTask = Task { @MainActor [weak self, weak rt] in
                 try? await Task.sleep(for: .seconds(delaySeconds))
-                guard !Task.isCancelled, let self else { return }
-                self.restartingAtByServer.removeValue(forKey: serverID)
-                self.restartTasks.removeValue(forKey: serverID)
+                guard !Task.isCancelled, let self, let rt else { return }
+                rt.restartingAt = nil
+                rt.restartTask = nil
                 guard let currentServer = self.servers.first(where: { $0.id == serverID }) else { return }
-                await self.processManager.start(server: currentServer, bridgePort: self.lastBridgePort)
-            }
-        } else {
-            restartingAtByServer.removeValue(forKey: serverID)
-            appendLog(
-                LogEntry(
-                    stream: .system,
-                    message: "Auto-restart paused after \(Self.maxAutoRestartAttempts) rapid crashes. Click Start to retry."
-                ),
-                for: serverID
-            )
-            crashNotifier.notifyCrash(
-                serverName: server.name,
-                reason: "Exited unexpectedly (\(reasonText))",
-                restartDelaySeconds: nil
-            )
-        }
-    }
-
-    private func cancelScheduledRestart(for serverID: UUID) {
-        restartTasks.removeValue(forKey: serverID)?.cancel()
-        restartingAtByServer.removeValue(forKey: serverID)
-    }
-
-    private func preloadIcons(for configs: [MCPServerConfig]) {
-        for config in configs {
-            let serverID = config.id
-            Task { [weak self] in
-                guard let self else { return }
-                if let image = await self.iconService.icon(for: config) {
-                    if self.servers.contains(where: { $0.id == serverID }) {
-                        self.iconsByServer[serverID] = image
-                    }
-                }
+                self.processManager.start(server: currentServer)
             }
         }
     }
 
-    private func appendLog(_ entry: LogEntry, for serverID: UUID) {
-        var list = logsByServer[serverID] ?? []
-        list.append(entry)
-        if list.count > Self.maxLogEntriesPerServer {
-            list.removeFirst(list.count - Self.maxLogEntriesPerServer)
+    private func preloadIcons(for serversToLoad: [MCPServerConfig]) {
+        for server in serversToLoad {
+            loadIcon(for: server)
         }
-        logsByServer[serverID] = list
     }
 
-    private func appendTrafficEvent(_ event: MCPTrafficEvent, for serverID: UUID) {
-        var list = trafficByServer[serverID] ?? []
-        list.insert(event, at: 0)
-        if list.count > Self.maxTrafficEventsPerServer {
-            list.removeLast(list.count - Self.maxTrafficEventsPerServer)
+    private func loadIcon(for server: MCPServerConfig) {
+        let serverID = server.id
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let data = await self.iconService.iconData(for: server) {
+                self.runtime(for: serverID).iconData = data
+            }
         }
-        trafficByServer[serverID] = list
     }
+
+    // MARK: - Helpers
 
     private func persistServers() {
         do {
             try configFile.saveServers(servers)
             saveError = nil
         } catch {
-            saveError = error.localizedDescription
+            saveError = "Failed to save servers: \(error.localizedDescription)"
         }
+    }
+
+    func resolveExecutable(_ command: String) async -> ExecutableLookup {
+        await processManager.resolveExecutable(command)
+    }
+
+    func uniqueSlug(for candidate: String, excluding excludedID: UUID? = nil) -> String {
+        let base = MCPServerConfig.makeSlug(from: candidate)
+        let taken = Set(
+            servers
+                .filter { $0.id != excludedID }
+                .map(\.slug)
+        )
+        if !taken.contains(base) {
+            return base
+        }
+        var suffix = 2
+        while taken.contains("\(base)-\(suffix)") {
+            suffix += 1
+        }
+        return "\(base)-\(suffix)"
     }
 }

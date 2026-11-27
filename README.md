@@ -1,6 +1,6 @@
 # Warplet MCP Bridge
 
-Small native macOS app to expose stdio (npx/uvx/bin) MCP servers through localhost URLs. Originally built for [Warplet](https://warplet.app) but works on it's own!
+Small native macOS app to expose and inspect stdio (npx/uvx/bin) MCP servers through localhost URLs. Originally built for [Warplet](https://warplet.app) but works on it's own!
 
 ![Overview](./screenshots/overview.png)
 
