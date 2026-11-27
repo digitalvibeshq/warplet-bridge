@@ -27,12 +27,7 @@ enum PortAllocator {
         }
         defer { close(fd) }
 
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-
+        var addr = loopbackAddress(port: 0)
         let bindResult = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                 Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -65,17 +60,21 @@ enum PortAllocator {
         var timeout = timeval(tv_sec: 0, tv_usec: 150_000)
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = UInt16(port).bigEndian
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-
+        var addr = loopbackAddress(port: UInt16(port))
         let result = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                 Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         return result == 0
+    }
+
+    private static func loopbackAddress(port: UInt16) -> sockaddr_in {
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr(BridgeURL.host))
+        return addr
     }
 }

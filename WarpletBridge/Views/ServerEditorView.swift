@@ -8,11 +8,11 @@ struct ServerEditorView: View {
         var value: String
     }
 
+    @Environment(ServersStore.self) private var serversStore
+    @Environment(BridgeStore.self) private var bridgeStore
+
     let existingServer: MCPServerConfig?
-    let bridgePort: Int
-    let existingIDs: Set<String>
-    let onCancel: () -> Void
-    let onSave: (MCPServerConfig) -> Void
+    let onDismiss: () -> Void
 
     @State private var name: String
     @State private var slug: String
@@ -22,21 +22,12 @@ struct ServerEditorView: View {
     @State private var autoStart: Bool
     @State private var envRows: [EnvRow]
 
-    init(
-        existingServer: MCPServerConfig?,
-        bridgePort: Int,
-        existingIDs: Set<String>,
-        onCancel: @escaping () -> Void,
-        onSave: @escaping (MCPServerConfig) -> Void
-    ) {
+    init(existingServer: MCPServerConfig?, onDismiss: @escaping () -> Void) {
         self.existingServer = existingServer
-        self.bridgePort = bridgePort
-        self.existingIDs = existingIDs
-        self.onCancel = onCancel
-        self.onSave = onSave
+        self.onDismiss = onDismiss
 
         _name = State(initialValue: existingServer?.name ?? "")
-        _slug = State(initialValue: existingServer?.id ?? "")
+        _slug = State(initialValue: existingServer?.slug ?? "")
         _slugEditedManually = State(initialValue: existingServer != nil)
         _command = State(initialValue: existingServer?.command ?? "")
         _workingDirectory = State(initialValue: existingServer?.workingDirectory ?? "")
@@ -52,15 +43,19 @@ struct ServerEditorView: View {
         MCPServerConfig.makeSlug(from: slug)
     }
 
+    private var existingSlugs: Set<String> {
+        Set(serversStore.servers.filter { $0.id != existingServer?.id }.map(\.slug))
+    }
+
     private var validationError: String? {
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "Enter a server name."
         }
-        if !MCPServerConfig.isValidSlug(normalizedSlug) {
-            return "Endpoint ID must start with a letter or number."
+        if normalizedSlug.isEmpty {
+            return "Endpoint slug must contain a letter or number."
         }
-        if existingIDs.contains(normalizedSlug) && normalizedSlug != existingServer?.id {
-            return "Endpoint ID '\(normalizedSlug)' is already in use."
+        if existingSlugs.contains(normalizedSlug) {
+            return "Endpoint slug '\(normalizedSlug)' is already in use."
         }
         if command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "Enter the stdio command to launch."
@@ -87,7 +82,7 @@ struct ServerEditorView: View {
                             }
                         }
 
-                    TextField("Endpoint ID", text: $slug, prompt: Text("safaridriver"))
+                    TextField("Endpoint Slug", text: $slug, prompt: Text("safaridriver"))
                         .font(.body.monospaced())
                         .onChange(of: slug) { _, newValue in
                             let derived = MCPServerConfig.makeSlug(from: name)
@@ -97,7 +92,7 @@ struct ServerEditorView: View {
                         }
 
                     LabeledContent("Exposed URL") {
-                        Text("http://127.0.0.1:\(bridgePort)/mcp/\(normalizedSlug.isEmpty ? "<id>" : normalizedSlug)")
+                        Text(BridgeURL.endpoint(slug: normalizedSlug.isEmpty ? "<slug>" : normalizedSlug, port: bridgeStore.port))
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                     }
@@ -156,7 +151,7 @@ struct ServerEditorView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Cancel", role: .cancel, action: onCancel)
+                Button("Cancel", role: .cancel, action: onDismiss)
                     .keyboardShortcut(.cancelAction)
                 Button(existingServer == nil ? "Add" : "Save") {
                     save()
@@ -181,13 +176,20 @@ struct ServerEditorView: View {
         }
         let cwd = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         let config = MCPServerConfig(
-            id: normalizedSlug,
+            id: existingServer?.id ?? UUID(),
+            slug: normalizedSlug,
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
             command: command.trimmingCharacters(in: .whitespacesAndNewlines),
             environment: envDict,
             workingDirectory: cwd.isEmpty ? nil : cwd,
             autoStart: autoStart
         )
-        onSave(config)
+
+        if existingServer != nil {
+            serversStore.updateServer(config, bridgePort: bridgeStore.port)
+        } else {
+            serversStore.addServer(config)
+        }
+        onDismiss()
     }
 }

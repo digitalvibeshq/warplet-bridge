@@ -36,16 +36,6 @@ enum ServerStatus: Equatable, Sendable {
         case .failed: "failed"
         }
     }
-
-    var displayLabel: String {
-        switch self {
-        case .stopped: "Stopped"
-        case .starting: "Starting..."
-        case .running: "Running"
-        case .stopping: "Stopping..."
-        case .failed: "Failed"
-        }
-    }
 }
 
 /// Lifecycle state of the local Warplet Bridge HTTP server (`127.0.0.1:<port>`).
@@ -54,11 +44,22 @@ enum BridgeServerStatus: Equatable, Sendable {
     case starting
     case listening(port: Int)
     case failed(String)
+}
 
-    var listeningPort: Int? {
-        if case .listening(let port) = self { return port }
-        return nil
-    }
+/// Login item registration status exposed by the bridge store.
+enum LaunchAtLoginState: Equatable, Sendable {
+    case enabled
+    case disabled
+    case requiresApproval
+    case unavailable
+    case unknown
+}
+
+/// Errors encountered when reading or writing shared Keychain credentials.
+enum BridgeKeychainError: Error, Equatable, Sendable {
+    case missingEntitlement
+    case unexpectedStatus(Int32)
+    case invalidEncoding
 }
 
 /// A single timestamped log line captured from a managed server process or bridge lifecycle event.
@@ -69,20 +70,8 @@ struct LogEntry: Identifiable, Hashable, Sendable {
         case system
     }
 
-    let id: UUID
-    let timestamp: Date
+    let id: UUID = UUID()
+    let timestamp: Date = Date()
     let stream: Stream
     let message: String
-
-    init(
-        id: UUID = UUID(),
-        timestamp: Date = Date(),
-        stream: Stream,
-        message: String
-    ) {
-        self.id = id
-        self.timestamp = timestamp
-        self.stream = stream
-        self.message = message
-    }
 }

@@ -2,20 +2,15 @@ import SwiftUI
 
 /// SwiftUI leaf view presented inside an AppKit sheet for Bridge settings, Launch at Login, and Bearer token management.
 struct SettingsView: View {
-    let controller: BridgeAppController
+    @Environment(BridgeStore.self) private var bridgeStore
+
     let onClose: () -> Void
 
-    @State private var portText: String
+    @State private var portText = ""
     @State private var revealToken = false
     @State private var copiedToken = false
     @State private var copiedCurl = false
     @State private var confirmRegenerate = false
-
-    init(controller: BridgeAppController, onClose: @escaping () -> Void) {
-        self.controller = controller
-        self.onClose = onClose
-        _portText = State(initialValue: String(controller.settings.port))
-    }
 
     private var parsedPort: Int? {
         guard let value = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -26,7 +21,7 @@ struct SettingsView: View {
     }
 
     private var sampleCurlCommand: String {
-        "curl -H \"Authorization: Bearer \(controller.bearerToken)\" http://127.0.0.1:\(controller.settings.port)/servers"
+        "curl -H \"Authorization: Bearer \(bridgeStore.bearerToken)\" \(BridgeURL.servers(port: bridgeStore.port))"
     }
 
     var body: some View {
@@ -44,21 +39,27 @@ struct SettingsView: View {
                     Toggle(
                         "Start on Launch",
                         isOn: Binding(
-                            get: { controller.startOnLaunch },
-                            set: { controller.setStartOnLaunch($0) }
+                            get: { bridgeStore.startOnLaunch },
+                            set: { bridgeStore.setStartOnLaunch($0) }
                         )
                     )
 
                     LabeledContent("Login Item Status") {
-                        Text(LaunchAtLoginManager.statusDescription)
+                        Text(bridgeStore.launchAtLoginState.displayLabel)
                             .foregroundStyle(.secondary)
+                    }
+
+                    if let launchError = bridgeStore.launchAtLoginError {
+                        Text(launchError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
                     }
                 }
 
                 Section("Local HTTP Bridge") {
                     LabeledContent("Status") {
-                        Text(bridgeStatusText)
-                            .foregroundStyle(bridgeStatusColor)
+                        Text(bridgeStore.bridgeStatus.detailText)
+                            .foregroundStyle(bridgeStore.bridgeStatus.indicatorColor)
                     }
 
                     HStack {
@@ -67,21 +68,21 @@ struct SettingsView: View {
                             .frame(width: 110)
                         Button("Apply") {
                             if let parsedPort {
-                                controller.updatePort(parsedPort)
+                                bridgeStore.updatePort(parsedPort)
                             }
                         }
-                        .disabled(parsedPort == nil || parsedPort == controller.settings.port)
+                        .disabled(parsedPort == nil || parsedPort == bridgeStore.port)
                     }
 
                     LabeledContent("Discovery Endpoint") {
-                        Text("http://127.0.0.1:\(controller.settings.port)/servers")
+                        Text(BridgeURL.servers(port: bridgeStore.port))
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                     }
 
                     LabeledContent("MCP Endpoint Pattern") {
-                        Text("http://127.0.0.1:\(controller.settings.port)/mcp/<id>")
+                        Text(BridgeURL.endpoint(slug: "<slug>", port: bridgeStore.port))
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                     }
@@ -90,7 +91,7 @@ struct SettingsView: View {
                 Section("Authentication Token") {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
-                            Text(revealToken ? controller.bearerToken : String(repeating: "*", count: 32))
+                            Text(revealToken ? bridgeStore.bearerToken : String(repeating: "*", count: 32))
                                 .font(.caption.monospaced())
                                 .lineLimit(1)
                                 .truncationMode(.middle)
@@ -109,7 +110,7 @@ struct SettingsView: View {
                             .help(revealToken ? "Hide Token" : "Reveal Token")
 
                             Button {
-                                controller.copyToPasteboard(controller.bearerToken)
+                                copyToPasteboard(bridgeStore.bearerToken)
                                 copiedToken = true
                                 Task {
                                     try? await Task.sleep(for: .seconds(1.5))
@@ -121,23 +122,19 @@ struct SettingsView: View {
                             .buttonStyle(.bordered)
                         }
 
-                        HStack {
-                            Text("Storage: \(controller.tokenStorageMode.rawValue)")
+                        if let keychainError = bridgeStore.keychainError {
+                            Text(keychainError.displayMessage)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        } else {
+                            Text("Stored in shared Keychain (\(bridgeStore.keychainAccessGroup))")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-
-                            Spacer()
-
-                            Button("Regenerate Token", role: .destructive) {
-                                confirmRegenerate = true
-                            }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
                         }
 
                         HStack {
                             Button {
-                                controller.copyToPasteboard(sampleCurlCommand)
+                                copyToPasteboard(sampleCurlCommand)
                                 copiedCurl = true
                                 Task {
                                     try? await Task.sleep(for: .seconds(1.5))
@@ -148,16 +145,15 @@ struct SettingsView: View {
                                     .font(.caption)
                             }
                             .buttonStyle(.borderless)
-                            Spacer()
-                        }
-                    }
-                }
 
-                if let error = controller.lastError {
-                    Section {
-                        Text(error)
+                            Spacer()
+
+                            Button("Regenerate Token", role: .destructive) {
+                                confirmRegenerate = true
+                            }
+                            .buttonStyle(.borderless)
                             .font(.caption)
-                            .foregroundStyle(.red)
+                        }
                     }
                 }
             }
@@ -176,7 +172,7 @@ struct SettingsView: View {
         }
         .frame(width: 520, height: 470)
         .onAppear {
-            controller.refreshLaunchAtLoginStatus()
+            portText = String(bridgeStore.port)
         }
         .confirmationDialog(
             "Regenerate Bridge Token?",
@@ -184,33 +180,11 @@ struct SettingsView: View {
             titleVisibility: .visible
         ) {
             Button("Regenerate", role: .destructive) {
-                controller.regenerateToken()
+                bridgeStore.regenerateToken()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Clients using the previous bearer token will receive 401 Unauthorized until updated.")
-        }
-    }
-
-    private var bridgeStatusText: String {
-        switch controller.bridgeStatus {
-        case .listening(let port):
-            "Listening on 127.0.0.1:\(port)"
-        case .starting:
-            "Starting..."
-        case .failed(let message):
-            "Failed: \(message)"
-        case .stopped:
-            "Stopped"
-        }
-    }
-
-    private var bridgeStatusColor: Color {
-        switch controller.bridgeStatus {
-        case .listening: .green
-        case .starting: .orange
-        case .failed: .red
-        case .stopped: .secondary
         }
     }
 }

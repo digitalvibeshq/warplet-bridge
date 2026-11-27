@@ -1,19 +1,43 @@
 import AppKit
 
+/// AppKit composition root owning the stores, menubar status item, and main window.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private let controller = BridgeAppController()
+    private let serversStore: ServersStore
+    private let bridgeStore: BridgeStore
     private var statusItem: NSStatusItem?
     private var window: NSWindow?
     private var mainViewController: MainViewController?
     private var signalSources: [DispatchSourceSignal] = []
+
+    override init() {
+        let configFile = ServerConfigFile()
+        let shell = ShellEnvironment()
+        let processManager = MCPProcessManager(shell: shell)
+        let serversStore = ServersStore(configFile: configFile, processManager: processManager)
+
+        let keychain = BridgeKeychain()
+        let launchAtLogin = LaunchAtLoginService()
+        let httpServer = BridgeHTTPServer()
+        let bridgeStore = BridgeStore(
+            keychain: keychain,
+            launchAtLogin: launchAtLogin,
+            servers: serversStore,
+            httpServer: httpServer
+        )
+
+        self.serversStore = serversStore
+        self.bridgeStore = bridgeStore
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenu.make()
         installTerminationSignalHandlers()
         setupStatusItem()
         setupMainWindow()
-        controller.startOnAppLaunch()
+        bridgeStore.start()
+        serversStore.startAutoStartServers(bridgePort: bridgeStore.port)
         showMainWindow()
     }
 
@@ -30,7 +54,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        controller.shutdownAll()
+        bridgeStore.shutdown()
+        serversStore.shutdownAll()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -78,9 +103,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let menu = NSMenu()
 
         let statusLine: String
-        switch controller.bridgeStatus {
+        switch bridgeStore.bridgeStatus {
         case .listening(let port):
-            statusLine = "Bridge: 127.0.0.1:\(port) (\(controller.runningServerCount) running)"
+            statusLine = "Bridge: \(BridgeURL.host):\(port) (\(serversStore.runningServerCount) running)"
         case .starting:
             statusLine = "Bridge: Starting..."
         case .failed:
@@ -115,7 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: - Main Window Management
 
     private func setupMainWindow() {
-        let viewController = MainViewController(controller: controller)
+        let viewController = MainViewController(serversStore: serversStore, bridgeStore: bridgeStore)
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 920, height: 580),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],

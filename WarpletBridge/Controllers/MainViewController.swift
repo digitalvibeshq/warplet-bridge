@@ -1,14 +1,16 @@
 import AppKit
 import SwiftUI
 
-/// Main AppKit split view controller coordinating the MCP server sidebar, live log panel,
-/// and AppKit-presented sheets for adding/editing servers and configuring bridge settings.
+/// Main AppKit split view controller hosting the sidebar and log detail SwiftUI leaves
+/// and presenting AppKit sheets for adding/editing servers and configuring bridge settings.
 @MainActor
 final class MainViewController: NSSplitViewController {
-    private let controller: BridgeAppController
+    private let serversStore: ServersStore
+    private let bridgeStore: BridgeStore
 
-    init(controller: BridgeAppController) {
-        self.controller = controller
+    init(serversStore: ServersStore, bridgeStore: BridgeStore) {
+        self.serversStore = serversStore
+        self.bridgeStore = bridgeStore
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -23,12 +25,14 @@ final class MainViewController: NSSplitViewController {
         splitView.dividerStyle = .thin
 
         let sidebarRoot = ServerSidebarView(
-            controller: controller,
             onAddServer: { [weak self] in self?.presentAddServerSheet() },
             onEditServer: { [weak self] server in self?.presentEditServerSheet(server) },
             onDeleteServer: { [weak self] server in self?.confirmDeleteServer(server) },
             onOpenSettings: { [weak self] in self?.presentSettingsSheet() }
         )
+        .environment(serversStore)
+        .environment(bridgeStore)
+
         let sidebarController = NSHostingController(rootView: sidebarRoot)
         let sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarController)
         sidebarItem.minimumThickness = 230
@@ -36,11 +40,12 @@ final class MainViewController: NSSplitViewController {
         sidebarItem.canCollapse = false
 
         let detailRoot = ServerLogView(
-            controller: controller,
             onAddServer: { [weak self] in self?.presentAddServerSheet() },
-            onAddSampleServer: { [weak self] in self?.addSampleSafariDriverServer() },
             onEditServer: { [weak self] server in self?.presentEditServerSheet(server) }
         )
+        .environment(serversStore)
+        .environment(bridgeStore)
+
         let detailController = NSHostingController(rootView: detailRoot)
         let detailItem = NSSplitViewItem(viewController: detailController)
         detailItem.minimumThickness = 460
@@ -70,19 +75,20 @@ final class MainViewController: NSSplitViewController {
         )
 
         let settingsView = SettingsView(
-            controller: controller,
             onClose: { [weak parentWindow, weak sheetWindow] in
                 guard let parentWindow, let sheetWindow else { return }
                 parentWindow.endSheet(sheetWindow)
             }
         )
+        .environment(bridgeStore)
+
         sheetWindow.contentViewController = NSHostingController(rootView: settingsView)
         parentWindow.beginSheet(sheetWindow)
     }
 
     func confirmDeleteServer(_ server: MCPServerConfig) {
         guard let parentWindow = view.window else {
-            controller.deleteServer(id: server.id)
+            serversStore.deleteServer(id: server.id)
             return
         }
 
@@ -96,18 +102,9 @@ final class MainViewController: NSSplitViewController {
 
         alert.beginSheetModal(for: parentWindow) { [weak self] response in
             if response == .alertFirstButtonReturn {
-                self?.controller.deleteServer(id: server.id)
+                self?.serversStore.deleteServer(id: server.id)
             }
         }
-    }
-
-    private func addSampleSafariDriverServer() {
-        let sample = MCPServerConfig(
-            id: "safaridriver",
-            name: "Safari Driver",
-            command: "/usr/bin/safaridriver --mcp"
-        )
-        controller.addServer(sample)
     }
 
     private func presentEditorSheet(existingServer: MCPServerConfig?) {
@@ -120,26 +117,16 @@ final class MainViewController: NSSplitViewController {
             defer: false
         )
 
-        let existingIDs = Set(controller.servers.map(\.id))
         let editorView = ServerEditorView(
             existingServer: existingServer,
-            bridgePort: controller.settings.port,
-            existingIDs: existingIDs,
-            onCancel: { [weak parentWindow, weak sheetWindow] in
+            onDismiss: { [weak parentWindow, weak sheetWindow] in
                 guard let parentWindow, let sheetWindow else { return }
                 parentWindow.endSheet(sheetWindow)
-            },
-            onSave: { [weak self, weak parentWindow, weak sheetWindow] updated in
-                if let existingServer {
-                    self?.controller.updateServer(originalID: existingServer.id, updated: updated)
-                } else {
-                    self?.controller.addServer(updated)
-                }
-                if let parentWindow, let sheetWindow {
-                    parentWindow.endSheet(sheetWindow)
-                }
             }
         )
+        .environment(serversStore)
+        .environment(bridgeStore)
+
         sheetWindow.contentViewController = NSHostingController(rootView: editorView)
         parentWindow.beginSheet(sheetWindow)
     }

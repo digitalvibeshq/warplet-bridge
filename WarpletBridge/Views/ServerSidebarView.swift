@@ -2,7 +2,9 @@ import SwiftUI
 
 /// SwiftUI leaf view rendered inside the AppKit sidebar pane of the main split view.
 struct ServerSidebarView: View {
-    @Bindable var controller: BridgeAppController
+    @Environment(ServersStore.self) private var serversStore
+    @Environment(BridgeStore.self) private var bridgeStore
+
     let onAddServer: () -> Void
     let onEditServer: (MCPServerConfig) -> Void
     let onDeleteServer: (MCPServerConfig) -> Void
@@ -14,7 +16,7 @@ struct ServerSidebarView: View {
 
             Divider()
 
-            if controller.servers.isEmpty {
+            if serversStore.servers.isEmpty {
                 emptySidebar
             } else {
                 serverList
@@ -63,24 +65,25 @@ struct ServerSidebarView: View {
     }
 
     private var serverList: some View {
-        List(controller.servers, selection: $controller.selectedServerID) { server in
+        @Bindable var bindableServers = serversStore
+        return List(serversStore.servers, selection: $bindableServers.selectedServerID) { server in
             ServerRowView(
                 server: server,
-                status: controller.status(for: server.id),
-                onToggle: { controller.toggleServer(id: server.id) }
+                status: serversStore.status(for: server.id),
+                onToggle: { serversStore.toggleServer(id: server.id, bridgePort: bridgeStore.port) }
             )
             .tag(server.id)
             .contextMenu {
-                if controller.status(for: server.id).isActive {
-                    Button("Stop") { controller.stopServer(id: server.id) }
-                    Button("Restart") { controller.restartServer(id: server.id) }
+                if serversStore.status(for: server.id).isActive {
+                    Button("Stop") { serversStore.stopServer(id: server.id) }
+                    Button("Restart") { serversStore.restartServer(id: server.id, bridgePort: bridgeStore.port) }
                 } else {
-                    Button("Start") { controller.startServer(id: server.id) }
+                    Button("Start") { serversStore.startServer(id: server.id, bridgePort: bridgeStore.port) }
                 }
                 Divider()
                 Button("Edit...") { onEditServer(server) }
                 Button("Copy Endpoint URL") {
-                    controller.copyToPasteboard(server.endpointURL(port: controller.settings.port))
+                    copyToPasteboard(server.endpointURL(port: bridgeStore.port))
                 }
                 Divider()
                 Button("Delete", role: .destructive) { onDeleteServer(server) }
@@ -92,13 +95,13 @@ struct ServerSidebarView: View {
     private var bridgeFooter: some View {
         HStack(spacing: 8) {
             Circle()
-                .fill(bridgeStatusColor)
+                .fill(bridgeStore.bridgeStatus.indicatorColor)
                 .frame(width: 8, height: 8)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(bridgeStatusTitle)
+                Text(bridgeStore.bridgeStatus.sidebarTitle)
                     .font(.caption.weight(.medium))
-                Text("127.0.0.1:\(controller.settings.port)")
+                Text("\(BridgeURL.host):\(bridgeStore.port)")
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
             }
@@ -114,24 +117,6 @@ struct ServerSidebarView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(.bar)
-    }
-
-    private var bridgeStatusColor: Color {
-        switch controller.bridgeStatus {
-        case .listening: .green
-        case .starting: .orange
-        case .failed: .red
-        case .stopped: .secondary
-        }
-    }
-
-    private var bridgeStatusTitle: String {
-        switch controller.bridgeStatus {
-        case .listening: "Bridge Active"
-        case .starting: "Starting Bridge..."
-        case .failed: "Bridge Error"
-        case .stopped: "Bridge Stopped"
-        }
     }
 }
 

@@ -2,9 +2,10 @@ import SwiftUI
 
 /// SwiftUI leaf view rendered inside the AppKit detail pane showing controls and live logs for the selected server.
 struct ServerLogView: View {
-    let controller: BridgeAppController
+    @Environment(ServersStore.self) private var serversStore
+    @Environment(BridgeStore.self) private var bridgeStore
+
     let onAddServer: () -> Void
-    let onAddSampleServer: () -> Void
     let onEditServer: (MCPServerConfig) -> Void
 
     @State private var searchText = ""
@@ -19,7 +20,7 @@ struct ServerLogView: View {
     }()
 
     var body: some View {
-        if let server = controller.selectedServer {
+        if let server = serversStore.selectedServer {
             selectedServerContent(for: server)
         } else {
             emptyState
@@ -27,8 +28,8 @@ struct ServerLogView: View {
     }
 
     private func selectedServerContent(for server: MCPServerConfig) -> some View {
-        let status = controller.status(for: server.id)
-        let allLogs = controller.logs(for: server.id)
+        let status = serversStore.status(for: server.id)
+        let allLogs = serversStore.logs(for: server.id)
         let filteredLogs = filterLogs(allLogs)
 
         return VStack(spacing: 0) {
@@ -61,7 +62,7 @@ struct ServerLogView: View {
 
                 HStack(spacing: 6) {
                     Button {
-                        controller.toggleServer(id: server.id)
+                        serversStore.toggleServer(id: server.id, bridgePort: bridgeStore.port)
                     } label: {
                         Label(status.isActive ? "Stop" : "Start", systemImage: status.isActive ? "stop.fill" : "play.fill")
                     }
@@ -70,7 +71,7 @@ struct ServerLogView: View {
                     .controlSize(.small)
 
                     Button {
-                        controller.restartServer(id: server.id)
+                        serversStore.restartServer(id: server.id, bridgePort: bridgeStore.port)
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
@@ -91,7 +92,7 @@ struct ServerLogView: View {
             }
 
             HStack(spacing: 8) {
-                let url = server.endpointURL(port: controller.settings.port)
+                let url = server.endpointURL(port: bridgeStore.port)
                 Text(url)
                     .font(.caption.monospaced())
                     .padding(.horizontal, 8)
@@ -100,7 +101,7 @@ struct ServerLogView: View {
                     .textSelection(.enabled)
 
                 Button {
-                    controller.copyToPasteboard(url)
+                    copyToPasteboard(url)
                     copiedEndpoint = true
                     Task {
                         try? await Task.sleep(for: .seconds(1.5))
@@ -124,6 +125,12 @@ struct ServerLogView: View {
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                 }
+            }
+
+            if let saveError = serversStore.saveError {
+                Text("Could not save configuration: \(saveError)")
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
         }
         .padding(.horizontal, 16)
@@ -167,10 +174,10 @@ struct ServerLogView: View {
                 .font(.caption)
 
             Button {
-                let text = controller.logs(for: server.id)
+                let text = serversStore.logs(for: server.id)
                     .map { "[\(Self.timeFormatter.string(from: $0.timestamp))] [\($0.stream.rawValue.uppercased())] \($0.message)" }
                     .joined(separator: "\n")
-                controller.copyToPasteboard(text)
+                copyToPasteboard(text)
                 copiedLogs = true
                 Task {
                     try? await Task.sleep(for: .seconds(1.5))
@@ -184,7 +191,7 @@ struct ServerLogView: View {
             .disabled(totalCount == 0)
 
             Button {
-                controller.clearLogs(for: server.id)
+                serversStore.clearLogs(for: server.id)
             } label: {
                 Label("Clear", systemImage: "trash")
                     .font(.caption)
@@ -255,9 +262,18 @@ struct ServerLogView: View {
             HStack(spacing: 10) {
                 Button("Add MCP Server", action: onAddServer)
                     .buttonStyle(.borderedProminent)
-                if !controller.servers.contains(where: { $0.id == "safaridriver" }) {
-                    Button("Add Safari Driver Test", action: onAddSampleServer)
-                        .buttonStyle(.bordered)
+                if !serversStore.servers.contains(where: { $0.slug == "safaridriver" }) {
+                    Button("Add Safari Driver Test") {
+                        serversStore.addServer(
+                            MCPServerConfig(
+                                id: UUID(),
+                                slug: "safaridriver",
+                                name: "Safari Driver",
+                                command: "/usr/bin/safaridriver --mcp"
+                            )
+                        )
+                    }
+                    .buttonStyle(.bordered)
                 }
             }
         }
@@ -288,17 +304,11 @@ struct ServerLogView: View {
     }
 
     private func statusBadge(_ status: ServerStatus) -> some View {
-        let color: Color = switch status {
-        case .running: .green
-        case .starting, .stopping: .orange
-        case .failed: .red
-        case .stopped: .secondary
-        }
-        return Text(status.displayLabel)
+        Text(status.displayLabel)
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
-            .background(color.opacity(0.16), in: Capsule())
-            .foregroundStyle(color)
+            .background(status.badgeColor.opacity(0.16), in: Capsule())
+            .foregroundStyle(status.badgeColor)
     }
 }
