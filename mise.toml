@@ -1,0 +1,8 @@
+[tasks.build]
+description = "Build the Debug app"
+run = "xcodebuild -project WarpletBridge.xcodeproj -scheme WarpletBridge -configuration Debug -destination 'platform=macOS' -derivedDataPath .build -quiet build"
+
+[tasks.run]
+description = "Build and launch the app"
+depends = ["build"]
+run = "open .build/Build/Products/Debug/WarpletBridge.app"
