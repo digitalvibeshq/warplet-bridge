@@ -19,9 +19,9 @@
       },
     }, {
       "kind": "remote",
-      "repository": "https://github.com/swift-server/async-http-client.git",
+      "repository": "https://github.com/sparkle-project/Sparkle",
       "version": {
-        "up-to-next-major-version": "1.23.0",
+        "up-to-next-major-version": "2.10.1",
       },
     },
   ],
@@ -39,18 +39,19 @@
           "children": [
             { "path": "MCPServerConfig.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "ServerRuntimeState.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "MCPServerInputParser.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
           ],
         }, {
           "kind": "group",
           "path": "Services",
           "children": [
             { "path": "ShellEnvironment.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
-            { "path": "PortAllocator.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "MCPProcessManager.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "BridgeHTTPServer.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "ServerConfigFile.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "BridgeKeychain.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "LaunchAtLoginService.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "MCPConfigImporter.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
           ],
         }, {
           "kind": "group",
@@ -61,6 +62,9 @@
             { "path": "ServerEditorView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "SettingsView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
             { "path": "ViewFormatting.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "LogTextView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "MenubarPopoverView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
+            { "path": "ImportServersView.swift", "target-membership": [ "WarpletBridge/compile-sources" ] },
           ],
         }, {
           "kind": "group",
@@ -99,8 +103,8 @@
       ],
       "package-product-members": [
         {
-          "package": "async-http-client",
-          "product-name": "AsyncHTTPClient",
+          "package": "Sparkle",
+          "product-name": "Sparkle",
           "build-phase": { "build-phase": "frameworks" },
         }, {
           "package": "hummingbird",
@@ -111,8 +115,10 @@
       "build-settings": {
         "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
         "CODE_SIGN_ENTITLEMENTS": "WarpletBridge/WarpletBridge.entitlements",
-        "CODE_SIGN_IDENTITY": "-",
+        "CODE_SIGN_IDENTITY": "Apple Development",
+        "CODE_SIGN_STYLE": "Automatic",
         "COMBINE_HIDPI_IMAGES": "YES",
+        "DEVELOPMENT_TEAM": "5H2ALXUCTU",
         "ENABLE_HARDENED_RUNTIME": "YES",
         "GENERATE_INFOPLIST_FILE": "NO",
         "INFOPLIST_FILE": "WarpletBridge/Info.plist",
@@ -121,6 +127,7 @@
           "@executable_path/../Frameworks",
         ],
         "PRODUCT_BUNDLE_IDENTIFIER": "dev.digitalvibes.WarpletBridge",
+        "PROVISIONING_PROFILE_SPECIFIER": "",
         "SDKROOT": "macosx",
       },
     },

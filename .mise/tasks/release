@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+#MISE description="Build, notarize, and publish a GitHub release with a Sparkle appcast"
+#USAGE arg "<version>" help="Marketing version without the v prefix, e.g. 0.2.0"
+set -euo pipefail
+
+version="${usage_version:?}"
+tag="v$version"
+repo="digitalvibeshq/warplet-bridge"
+app="WarpletBridge"
+out=".build/release/$version"
+sparkle_bin=".build/SourcePackages/artifacts/sparkle/Sparkle/bin"
+# Sparkle compares CFBundleVersion, so it must increase monotonically across releases.
+build_number="$(git rev-list --count HEAD)"
+
+team_id="5H2ALXUCTU"
+# CI provides secrets via env; locally they come from fnox (1Password cache).
+sparkle_key="${SPARKLE_PRIVATE_KEY:-$(fnox get SPARKLE_PRIVATE_KEY)}"
+apple_id="${APPLE_NOTARIZE_APPLE_ID:-$(fnox get APPLE_NOTARIZE_APPLE_ID)}"
+apple_password="${APPLE_NOTARIZE_PASSWORD:-$(fnox get APPLE_NOTARIZE_PASSWORD)}"
+if [[ -z "$sparkle_key" || -z "$apple_id" || -z "$apple_password" ]]; then
+  echo "error: missing SPARKLE_PRIVATE_KEY, APPLE_NOTARIZE_APPLE_ID, or APPLE_NOTARIZE_PASSWORD" >&2
+  exit 1
+fi
+
+if ! git diff --quiet HEAD; then
+  echo "error: working tree has uncommitted changes" >&2
+  exit 1
+fi
+if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+  echo "error: tag $tag already exists" >&2
+  exit 1
+fi
+
+rm -rf "$out"
+mkdir -p "$out/dist"
+
+echo "==> Archiving $app $version ($build_number)"
+xcodebuild archive \
+  -project "$app.xcodeproj" \
+  -scheme "$app" \
+  -configuration Release \
+  -destination "generic/platform=macOS" \
+  -derivedDataPath .build \
+  -archivePath "$out/$app.xcarchive" \
+  MARKETING_VERSION="$version" \
+  CURRENT_PROJECT_VERSION="$build_number" \
+  -quiet
+
+cat >"$out/ExportOptions.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>method</key><string>developer-id</string>
+  <key>teamID</key><string>$team_id</string>
+  <key>signingStyle</key><string>automatic</string>
+</dict>
+</plist>
+EOF
+
+echo "==> Exporting with Developer ID"
+xcodebuild -exportArchive \
+  -archivePath "$out/$app.xcarchive" \
+  -exportPath "$out/export" \
+  -exportOptionsPlist "$out/ExportOptions.plist" \
+  -quiet
+
+echo "==> Notarizing"
+ditto -c -k --keepParent "$out/export/$app.app" "$out/notarize.zip"
+xcrun notarytool submit "$out/notarize.zip" \
+  --apple-id "$apple_id" \
+  --team-id "$team_id" \
+  --password "$apple_password" \
+  --wait
+xcrun stapler staple "$out/export/$app.app"
+
+zip_name="$app-$version.zip"
+ditto -c -k --keepParent "$out/export/$app.app" "$out/dist/$zip_name"
+
+echo "==> Generating appcast"
+printf '%s' "$sparkle_key" | "$sparkle_bin/generate_appcast" \
+  --ed-key-file - \
+  --download-url-prefix "https://github.com/$repo/releases/download/$tag/" \
+  --maximum-deltas 0 \
+  "$out/dist"
+
+echo "==> Publishing $tag"
+git tag "$tag"
+git push origin "$tag"
+gh release create "$tag" \
+  "$out/dist/$zip_name" \
+  "$out/dist/appcast.xml" \
+  --repo "$repo" \
+  --title "$tag" \
+  --generate-notes \
+  --verify-tag

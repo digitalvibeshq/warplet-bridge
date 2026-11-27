@@ -1,0 +1,7 @@
+[providers.1password]
+type = "1password"
+
+[secrets]
+SPARKLE_PRIVATE_KEY = { provider = "1password", value = "op://Dev/warplet-bridge/SPARKLE_PRIVATE_KEY" }
+APPLE_NOTARIZE_APPLE_ID = { provider = "1password", value = "op://Dev/warplet-bridge/APPLE_NOTARIZE_APPLE_ID" }
+APPLE_NOTARIZE_PASSWORD = { provider = "1password", value = "op://Dev/warplet-bridge/APPLE_NOTARIZE_PASSWORD" }
