@@ -35,21 +35,27 @@ signing_auth=(
   -authenticationKeyIssuerID "$asc_issuer_id"
 )
 
-if ! git diff --quiet HEAD; then
-  echo "error: working tree has uncommitted changes" >&2
-  exit 1
-fi
 if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
   echo "error: tag $tag already exists" >&2
   exit 1
 fi
 
+# Build from a checkout of the released commit so concurrent edits in the
+# working tree can't end up in the release.
+commit="$(git rev-parse HEAD)"
+src="$out/src"
 rm -rf "$out"
+git worktree prune
 mkdir -p "$out/dist"
+git worktree add --detach "$src" "$commit" >/dev/null
+trap 'rm -rf "$key_dir"; git worktree remove --force "$src" >/dev/null 2>&1 || true' EXIT
+if ! git diff --quiet HEAD; then
+  echo "warning: uncommitted changes are not included; releasing $(git rev-parse --short HEAD)" >&2
+fi
 
-echo "==> Archiving $app $version ($build_number)"
+echo "==> Archiving $app $version ($build_number) from $(git rev-parse --short "$commit")"
 xcodebuild archive \
-  -project "$app.xcodeproj" \
+  -project "$src/$app.xcodeproj" \
   -scheme "$app" \
   -configuration Release \
   -destination "generic/platform=macOS" \
@@ -62,7 +68,7 @@ xcodebuild archive \
 
 # API keys cannot create Developer ID profiles, so the export signs manually with the
 # profile created in the developer portal. Xcode only finds profiles installed by UUID.
-profile="Signing/WarpletBridge_Developer_ID.provisionprofile"
+profile="$src/Signing/WarpletBridge_Developer_ID.provisionprofile"
 profile_uuid="$(security cms -D -i "$profile" | plutil -extract UUID raw -)"
 profiles_dir="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
 mkdir -p "$profiles_dir"
@@ -132,7 +138,7 @@ printf '%s' "$sparkle_key" | "$sparkle_bin/generate_appcast" \
   "$out/dist"
 
 echo "==> Publishing $tag"
-git tag "$tag"
+git tag "$tag" "$commit"
 git push origin "$tag"
 gh release create "$tag" \
   "$out/dist/$zip_name" \
