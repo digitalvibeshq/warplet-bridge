@@ -86,7 +86,12 @@ final class MCPProcessManager {
         var killFallbackTask: Task<Void, Never>?
 
         var nextRequestID: Int64 = 1
-        var sessions: Set<String> = []
+        var sessions: [String: MCPClientSession] = [:]
+        var hasInitializedStdio = false
+        var initializedByInspector = false
+        var cachedInitializeResult: [String: Any]?
+        var serverInfoName: String?
+        var serverInfoVersion: String?
         var pendingRequests: [Int64: PendingRequest] = [:]
         var sseStreams: [UUID: (sessionID: String, continuation: AsyncStream<Data>.Continuation)] = [:]
 
@@ -107,12 +112,18 @@ final class MCPProcessManager {
         }
     }
 
+    private static let internalSessionID = "__warplet_bridge_internal__"
+    private static let inspectTimeout: Duration = .seconds(15)
+
     private let shell: ShellEnvironment
     private var processes: [UUID: ManagedProcess] = [:]
     private var generations: [UUID: UInt64] = [:]
 
     var onLog: ((UUID, LogEntry) -> Void)?
     var onStatusChange: ((UUID, ServerStatus) -> Void)?
+    var onSessionsChange: ((UUID, [MCPClientSession]) -> Void)?
+    var onTrafficEvent: ((UUID, MCPTrafficEvent) -> Void)?
+    var onUnexpectedCrash: ((UUID, String) -> Void)?
 
     init(shell: ShellEnvironment) {
         self.shell = shell
@@ -233,11 +244,13 @@ final class MCPProcessManager {
         }
 
         let pid = process.processIdentifier
+        let startedAt = Date()
         onLog?(
             server.id,
             LogEntry(stream: .system, message: "Running (PID \(pid)) at \(server.endpointURL(port: bridgePort))")
         )
-        onStatusChange?(server.id, .running(pid: pid))
+        onStatusChange?(server.id, .running(pid: pid, startedAt: startedAt))
+        onSessionsChange?(server.id, [])
     }
 
     func stop(serverID: UUID) {
@@ -307,24 +320,50 @@ final class MCPProcessManager {
             throw MCPBridgeError.invalidJSON("Expected a JSON-RPC object or non-empty array")
         }
 
-        let containsInitialize = messages.contains { ($0["method"] as? String) == "initialize" }
+        let initMessage = messages.first { ($0["method"] as? String) == "initialize" }
         let effectiveSessionID: String
         let createdSession: Bool
 
         if let sessionID, !sessionID.isEmpty {
-            guard managed.sessions.contains(sessionID) else {
+            guard var existingSession = managed.sessions[sessionID] else {
                 throw MCPBridgeError.unknownSession
             }
+            existingSession.lastActivityAt = Date()
+            if let initMessage {
+                let info = Self.extractClientInfo(from: initMessage)
+                if let name = info.name {
+                    existingSession = MCPClientSession(
+                        id: sessionID,
+                        clientName: name,
+                        clientVersion: info.version,
+                        connectedAt: existingSession.connectedAt,
+                        lastActivityAt: Date()
+                    )
+                }
+            }
+            managed.sessions[sessionID] = existingSession
             effectiveSessionID = sessionID
             createdSession = false
-        } else if containsInitialize {
+        } else if let initMessage {
             let newID = UUID().uuidString.lowercased()
-            managed.sessions.insert(newID)
+            let info = Self.extractClientInfo(from: initMessage)
+            let now = Date()
+            let session = MCPClientSession(
+                id: newID,
+                clientName: info.name ?? "MCP Client",
+                clientVersion: info.version,
+                connectedAt: now,
+                lastActivityAt: now
+            )
+            managed.sessions[newID] = session
             effectiveSessionID = newID
             createdSession = true
+            onSessionsChange?(serverID, Array(managed.sessions.values))
         } else {
             throw MCPBridgeError.missingSessionID
         }
+
+        let clientName = managed.sessions[effectiveSessionID]?.clientName ?? "MCP Client"
 
         var requestEntries: [(index: Int, message: [String: Any])] = []
         for (index, message) in messages.enumerated() {
@@ -332,6 +371,21 @@ final class MCPProcessManager {
                 requestEntries.append((index: index, message: message))
             } else {
                 try writeJSONLine(message, to: managed)
+                if let method = message["method"] as? String {
+                    let event = Self.makeTrafficEvent(
+                        serverID: serverID,
+                        sessionID: effectiveSessionID,
+                        clientName: clientName,
+                        requestObject: message,
+                        responseData: nil,
+                        statusCode: 202,
+                        durationMs: 0,
+                        forcedErrorMessage: nil
+                    )
+                    if method != "notifications/initialized" {
+                        onTrafficEvent?(serverID, event)
+                    }
+                }
             }
         }
 
@@ -347,7 +401,8 @@ final class MCPProcessManager {
             }
         } catch {
             if createdSession {
-                managed.sessions.remove(effectiveSessionID)
+                managed.sessions.removeValue(forKey: effectiveSessionID)
+                onSessionsChange?(serverID, Array(managed.sessions.values))
             }
             throw error
         }
@@ -357,12 +412,14 @@ final class MCPProcessManager {
                 preparedEntries,
                 serverID: serverID,
                 generation: generation,
-                sessionID: effectiveSessionID
+                sessionID: effectiveSessionID,
+                clientName: clientName
             )
             return .responses(sessionID: effectiveSessionID, payloads: orderedPayloads, isBatch: isBatch)
         } catch {
             if createdSession {
-                managed.sessions.remove(effectiveSessionID)
+                managed.sessions.removeValue(forKey: effectiveSessionID)
+                onSessionsChange?(serverID, Array(managed.sessions.values))
             }
             throw error
         }
@@ -372,14 +429,16 @@ final class MCPProcessManager {
         _ preparedEntries: [(index: Int, prepared: PreparedRequest)],
         serverID: UUID,
         generation: UInt64,
-        sessionID: String
+        sessionID: String,
+        clientName: String
     ) async throws -> [Data] {
         if preparedEntries.count == 1, let single = preparedEntries.first {
-            let payload = try await awaitPreparedRequest(
-                single.prepared,
+            let payload = try await executeSingleRequestWithTraffic(
+                prepared: single.prepared,
                 serverID: serverID,
                 generation: generation,
-                sessionID: sessionID
+                sessionID: sessionID,
+                clientName: clientName
             )
             return [payload]
         }
@@ -390,11 +449,12 @@ final class MCPProcessManager {
                 let prepared = entry.prepared
                 let index = entry.index
                 group.addTask {
-                    let response = try await self.awaitPreparedRequest(
-                        prepared,
+                    let response = try await self.executeSingleRequestWithTraffic(
+                        prepared: prepared,
                         serverID: serverID,
                         generation: generation,
-                        sessionID: sessionID
+                        sessionID: sessionID,
+                        clientName: clientName
                     )
                     return (index, response)
                 }
@@ -406,6 +466,81 @@ final class MCPProcessManager {
         return preparedEntries.compactMap { responsesByIndex[$0.index] }
     }
 
+    private func executeSingleRequestWithTraffic(
+        prepared: PreparedRequest,
+        serverID: UUID,
+        generation: UInt64,
+        sessionID: String,
+        clientName: String
+    ) async throws -> Data {
+        let clock = ContinuousClock()
+        let start = clock.now
+        let method = prepared.metadata.method
+
+        do {
+            var responseData = try await awaitPreparedRequest(
+                prepared,
+                serverID: serverID,
+                generation: generation,
+                sessionID: sessionID
+            )
+
+            // Cache initialize result, or fall back to cached initialize if a strict stdio server
+            // rejects a second initialize after Warplet Bridge's internal inspector ran first.
+            if method == "initialize",
+               let managed = processes[serverID],
+               managed.generation == generation,
+               let parsedResponse = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] {
+                if let result = parsedResponse["result"] as? [String: Any] {
+                    managed.hasInitializedStdio = true
+                    managed.cachedInitializeResult = result
+                    Self.captureServerInfo(from: result, into: managed)
+                } else if parsedResponse["error"] != nil,
+                          managed.initializedByInspector,
+                          let cachedResult = managed.cachedInitializeResult {
+                    let synthesized: [String: Any] = [
+                        "jsonrpc": "2.0",
+                        "id": prepared.originalID.jsonValue,
+                        "result": cachedResult,
+                    ]
+                    if let synthesizedData = try? JSONSerialization.data(withJSONObject: synthesized) {
+                        responseData = synthesizedData
+                    }
+                }
+            }
+
+            let elapsed = start.duration(to: clock.now)
+            let durationMs = Self.milliseconds(from: elapsed)
+            let event = Self.makeTrafficEvent(
+                serverID: serverID,
+                sessionID: sessionID,
+                clientName: clientName,
+                metadata: prepared.metadata,
+                responseData: responseData,
+                statusCode: 200,
+                durationMs: durationMs,
+                forcedErrorMessage: nil
+            )
+            onTrafficEvent?(serverID, event)
+            return responseData
+        } catch {
+            let elapsed = start.duration(to: clock.now)
+            let durationMs = Self.milliseconds(from: elapsed)
+            let event = Self.makeTrafficEvent(
+                serverID: serverID,
+                sessionID: sessionID,
+                clientName: clientName,
+                metadata: prepared.metadata,
+                responseData: nil,
+                statusCode: 502,
+                durationMs: durationMs,
+                forcedErrorMessage: error.localizedDescription
+            )
+            onTrafficEvent?(serverID, event)
+            throw error
+        }
+    }
+
     func openEventStream(serverID: UUID, sessionID: String?) throws -> (sessionID: String, stream: AsyncStream<Data>) {
         guard let managed = processes[serverID], managed.process.isRunning else {
             throw MCPBridgeError.serverNotRunning
@@ -413,7 +548,7 @@ final class MCPProcessManager {
         guard let sessionID, !sessionID.isEmpty else {
             throw MCPBridgeError.missingSessionID
         }
-        guard managed.sessions.contains(sessionID) else {
+        guard managed.sessions[sessionID] != nil else {
             throw MCPBridgeError.unknownSession
         }
 
@@ -442,9 +577,10 @@ final class MCPProcessManager {
         guard let sessionID, !sessionID.isEmpty else {
             throw MCPBridgeError.missingSessionID
         }
-        guard managed.sessions.remove(sessionID) != nil else {
+        guard managed.sessions.removeValue(forKey: sessionID) != nil else {
             throw MCPBridgeError.unknownSession
         }
+        onSessionsChange?(serverID, Array(managed.sessions.values))
 
         let matchingStreams = managed.sseStreams.filter { $0.value.sessionID == sessionID }.map(\.key)
         for streamID in matchingStreams {
@@ -460,12 +596,284 @@ final class MCPProcessManager {
         }
     }
 
+    // MARK: - Built-in MCP Introspection & Playground
+
+    /// Queries a running MCP server for its tools, resources, and prompts without creating an external client session.
+    func inspectCapabilities(serverID: UUID) async -> MCPServerCapabilitiesSnapshot {
+        guard let managed = processes[serverID], managed.process.isRunning else {
+            return MCPServerCapabilitiesSnapshot(
+                serverName: nil,
+                serverVersion: nil,
+                tools: [],
+                resources: [],
+                prompts: [],
+                inspectedAt: Date(),
+                errorMessage: "Server is not running."
+            )
+        }
+
+        let generation = managed.generation
+
+        do {
+            try await ensureStdioInitialized(serverID: serverID, generation: generation)
+        } catch {
+            return MCPServerCapabilitiesSnapshot(
+                serverName: managed.serverInfoName,
+                serverVersion: managed.serverInfoVersion,
+                tools: [],
+                resources: [],
+                prompts: [],
+                inspectedAt: Date(),
+                errorMessage: "Initialize failed: \(error.localizedDescription)"
+            )
+        }
+
+        var tools: [MCPToolInfo] = []
+        var resources: [MCPResourceInfo] = []
+        var prompts: [MCPPromptInfo] = []
+        var firstError: String?
+
+        // 1. tools/list (with optional cursor pagination)
+        do {
+            var cursor: String?
+            for _ in 0..<10 {
+                var params: [String: Any] = [:]
+                if let cursor { params["cursor"] = cursor }
+                let response = try await sendInternalRequest(
+                    serverID: serverID,
+                    generation: generation,
+                    method: "tools/list",
+                    params: params,
+                    timeout: Self.inspectTimeout
+                )
+                if let result = response["result"] as? [String: Any],
+                   let rawTools = result["tools"] as? [[String: Any]] {
+                    tools.append(contentsOf: rawTools.compactMap(Self.parseToolInfo(from:)))
+                    if let next = result["nextCursor"] as? String, !next.isEmpty {
+                        cursor = next
+                    } else {
+                        break
+                    }
+                } else if let err = Self.extractJSONRPCErrorMessage(from: response) {
+                    if !Self.isMethodNotFoundError(response) {
+                        firstError = err
+                    }
+                    break
+                } else {
+                    break
+                }
+            }
+        } catch {
+            firstError = error.localizedDescription
+        }
+
+        // 2. resources/list (optional capability)
+        if let response = try? await sendInternalRequest(
+            serverID: serverID,
+            generation: generation,
+            method: "resources/list",
+            params: [:],
+            timeout: .seconds(8)
+        ),
+           let result = response["result"] as? [String: Any],
+           let rawResources = result["resources"] as? [[String: Any]] {
+            resources = rawResources.compactMap(Self.parseResourceInfo(from:))
+        }
+
+        // 3. prompts/list (optional capability)
+        if let response = try? await sendInternalRequest(
+            serverID: serverID,
+            generation: generation,
+            method: "prompts/list",
+            params: [:],
+            timeout: .seconds(8)
+        ),
+           let result = response["result"] as? [String: Any],
+           let rawPrompts = result["prompts"] as? [[String: Any]] {
+            prompts = rawPrompts.compactMap(Self.parsePromptInfo(from:))
+        }
+
+        let currentManaged = processes[serverID]
+        return MCPServerCapabilitiesSnapshot(
+            serverName: currentManaged?.serverInfoName,
+            serverVersion: currentManaged?.serverInfoVersion,
+            tools: tools,
+            resources: resources,
+            prompts: prompts,
+            inspectedAt: Date(),
+            errorMessage: tools.isEmpty && resources.isEmpty && prompts.isEmpty ? firstError : nil
+        )
+    }
+
+    /// Invokes a tool directly from the built-in MCP playground and records the call in the live traffic feed.
+    func callTool(serverID: UUID, toolName: String, argumentsJSON: String) async throws -> MCPToolCallResult {
+        guard let managed = processes[serverID], managed.process.isRunning else {
+            throw MCPBridgeError.serverNotRunning
+        }
+
+        let trimmedArgs = argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        let argumentsObject: [String: Any]
+        if trimmedArgs.isEmpty || trimmedArgs == "{}" {
+            argumentsObject = [:]
+        } else {
+            guard let data = trimmedArgs.data(using: .utf8),
+                  let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw MCPBridgeError.invalidJSON("Arguments must be a valid JSON object.")
+            }
+            argumentsObject = parsed
+        }
+
+        let generation = managed.generation
+        try await ensureStdioInitialized(serverID: serverID, generation: generation)
+
+        let requestObject: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": [
+                "name": toolName,
+                "arguments": argumentsObject,
+            ],
+        ]
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        let prepared = try prepareRequest(requestObject, on: managed)
+
+        do {
+            let responseData = try await awaitPreparedRequest(
+                prepared,
+                serverID: serverID,
+                generation: generation,
+                sessionID: Self.internalSessionID,
+                timeout: Self.requestTimeout
+            )
+            let durationMs = Self.milliseconds(from: start.duration(to: clock.now))
+            let event = Self.makeTrafficEvent(
+                serverID: serverID,
+                sessionID: Self.internalSessionID,
+                clientName: "Playground",
+                requestObject: requestObject,
+                responseData: responseData,
+                statusCode: 200,
+                durationMs: durationMs,
+                forcedErrorMessage: nil
+            )
+            onTrafficEvent?(serverID, event)
+
+            return Self.parseToolCallResult(from: responseData, durationMs: durationMs)
+        } catch {
+            let durationMs = Self.milliseconds(from: start.duration(to: clock.now))
+            let event = Self.makeTrafficEvent(
+                serverID: serverID,
+                sessionID: Self.internalSessionID,
+                clientName: "Playground",
+                requestObject: requestObject,
+                responseData: nil,
+                statusCode: 502,
+                durationMs: durationMs,
+                forcedErrorMessage: error.localizedDescription
+            )
+            onTrafficEvent?(serverID, event)
+            throw error
+        }
+    }
+
+    private func ensureStdioInitialized(serverID: UUID, generation: UInt64) async throws {
+        guard let managed = processes[serverID],
+              managed.generation == generation,
+              managed.process.isRunning else {
+            throw MCPBridgeError.serverNotRunning
+        }
+
+        if managed.hasInitializedStdio {
+            return
+        }
+
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+        let initResponse = try await sendInternalRequest(
+            serverID: serverID,
+            generation: generation,
+            method: "initialize",
+            params: [
+                "protocolVersion": "2025-03-26",
+                "capabilities": [String: Any](),
+                "clientInfo": [
+                    "name": "Warplet Bridge",
+                    "version": version,
+                ],
+            ],
+            timeout: Self.inspectTimeout
+        )
+
+        guard let current = processes[serverID], current.generation == generation else {
+            throw MCPBridgeError.processExited
+        }
+
+        if let result = initResponse["result"] as? [String: Any] {
+            current.hasInitializedStdio = true
+            current.initializedByInspector = true
+            current.cachedInitializeResult = result
+            Self.captureServerInfo(from: result, into: current)
+            try? writeJSONLine(
+                [
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized",
+                ],
+                to: current
+            )
+        } else if let message = Self.extractJSONRPCErrorMessage(from: initResponse) {
+            throw MCPBridgeError.invalidJSON(message)
+        }
+    }
+
+    private func sendInternalRequest(
+        serverID: UUID,
+        generation: UInt64,
+        method: String,
+        params: [String: Any],
+        timeout: Duration
+    ) async throws -> [String: Any] {
+        guard let managed = processes[serverID],
+              managed.generation == generation,
+              managed.process.isRunning else {
+            throw MCPBridgeError.serverNotRunning
+        }
+
+        let message: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        ]
+        let prepared = try prepareRequest(message, on: managed)
+        let responseData = try await awaitPreparedRequest(
+            prepared,
+            serverID: serverID,
+            generation: generation,
+            sessionID: Self.internalSessionID,
+            timeout: timeout
+        )
+        guard let parsed = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
+            throw MCPBridgeError.invalidJSON("Server returned non-object JSON response.")
+        }
+        return parsed
+    }
+
     // MARK: - JSON-RPC Helpers
+
+    private struct TrafficRequestMetadata: Sendable {
+        let method: String
+        let toolName: String?
+        let argumentsSummary: String?
+        let requestJSON: String
+    }
 
     private struct PreparedRequest: Sendable {
         let internalID: Int64
         let originalID: JSONRPCID
         let lineData: Data
+        let metadata: TrafficRequestMetadata
     }
 
     private func isJSONRPCRequest(_ message: [String: Any]) -> Bool {
@@ -488,14 +896,21 @@ final class MCPProcessManager {
         var rewritten = message
         rewritten["id"] = internalID
         let lineData = try serializeJSONLine(rewritten)
-        return PreparedRequest(internalID: internalID, originalID: originalID, lineData: lineData)
+        let metadata = Self.extractTrafficMetadata(from: message)
+        return PreparedRequest(
+            internalID: internalID,
+            originalID: originalID,
+            lineData: lineData,
+            metadata: metadata
+        )
     }
 
     private func awaitPreparedRequest(
         _ prepared: PreparedRequest,
         serverID: UUID,
         generation: UInt64,
-        sessionID: String
+        sessionID: String,
+        timeout: Duration = MCPProcessManager.requestTimeout
     ) async throws -> Data {
         let internalID = prepared.internalID
 
@@ -524,7 +939,7 @@ final class MCPProcessManager {
                 }
 
                 pending.timeoutTask = Task { [weak self] in
-                    try? await Task.sleep(for: Self.requestTimeout)
+                    try? await Task.sleep(for: timeout)
                     guard !Task.isCancelled,
                           let self,
                           let current = self.processes[serverID],
@@ -619,7 +1034,363 @@ final class MCPProcessManager {
             entry.continuation.finish()
         }
 
-        managed.sessions.removeAll()
+        if !managed.sessions.isEmpty {
+            managed.sessions.removeAll()
+            onSessionsChange?(managed.serverID, [])
+        }
+    }
+
+    // MARK: - Introspection & Traffic Parsing Helpers
+
+    private static func extractClientInfo(from message: [String: Any]) -> (name: String?, version: String?) {
+        guard let params = message["params"] as? [String: Any],
+              let clientInfo = params["clientInfo"] as? [String: Any] else {
+            return (nil, nil)
+        }
+        let rawName = (clientInfo["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawVersion = (clientInfo["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = (rawName?.isEmpty == false) ? rawName : nil
+        let version = (rawVersion?.isEmpty == false) ? rawVersion : nil
+        return (name, version)
+    }
+
+    private static func captureServerInfo(from result: [String: Any], into managed: ManagedProcess) {
+        guard let serverInfo = result["serverInfo"] as? [String: Any] else { return }
+        if let name = serverInfo["name"] as? String, !name.isEmpty {
+            managed.serverInfoName = name
+        }
+        if let version = serverInfo["version"] as? String, !version.isEmpty {
+            managed.serverInfoVersion = version
+        }
+    }
+
+    private static func milliseconds(from duration: Duration) -> Int {
+        let comps = duration.components
+        let msFromSeconds = comps.seconds * 1_000
+        let msFromAttoseconds = comps.attoseconds / 1_000_000_000_000_000
+        return max(0, Int(msFromSeconds + msFromAttoseconds))
+    }
+
+    private static func prettyJSONString(from object: Any) -> String {
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(
+                withJSONObject: object,
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+              ),
+              let text = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return text
+    }
+
+    private static func prettyJSONString(from data: Data) -> String {
+        if let object = try? JSONSerialization.jsonObject(with: data) {
+            return prettyJSONString(from: object)
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func extractTrafficMetadata(from requestObject: [String: Any]) -> TrafficRequestMetadata {
+        let method = requestObject["method"] as? String ?? "unknown"
+        let params = requestObject["params"] as? [String: Any]
+
+        let toolName: String?
+        let argumentsSummary: String?
+        if method == "tools/call", let params {
+            toolName = params["name"] as? String
+            if let args = params["arguments"] as? [String: Any], !args.isEmpty {
+                argumentsSummary = summarizeArguments(args)
+            } else {
+                argumentsSummary = nil
+            }
+        } else if method == "resources/read", let uri = params?["uri"] as? String {
+            toolName = nil
+            argumentsSummary = uri
+        } else if method == "prompts/get", let name = params?["name"] as? String {
+            toolName = name
+            argumentsSummary = nil
+        } else {
+            toolName = nil
+            argumentsSummary = nil
+        }
+
+        return TrafficRequestMetadata(
+            method: method,
+            toolName: toolName,
+            argumentsSummary: argumentsSummary,
+            requestJSON: prettyJSONString(from: requestObject)
+        )
+    }
+
+    private static func makeTrafficEvent(
+        serverID: UUID,
+        sessionID: String,
+        clientName: String,
+        requestObject: [String: Any],
+        responseData: Data?,
+        statusCode: Int,
+        durationMs: Int,
+        forcedErrorMessage: String?
+    ) -> MCPTrafficEvent {
+        makeTrafficEvent(
+            serverID: serverID,
+            sessionID: sessionID,
+            clientName: clientName,
+            metadata: extractTrafficMetadata(from: requestObject),
+            responseData: responseData,
+            statusCode: statusCode,
+            durationMs: durationMs,
+            forcedErrorMessage: forcedErrorMessage
+        )
+    }
+
+    private static func makeTrafficEvent(
+        serverID: UUID,
+        sessionID: String,
+        clientName: String,
+        metadata: TrafficRequestMetadata,
+        responseData: Data?,
+        statusCode: Int,
+        durationMs: Int,
+        forcedErrorMessage: String?
+    ) -> MCPTrafficEvent {
+        let responseJSON = responseData.map(prettyJSONString(from:))
+
+        var isError = forcedErrorMessage != nil
+        var errorMessage = forcedErrorMessage
+        if let responseData,
+           let parsed = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] {
+            if let rpcError = extractJSONRPCErrorMessage(from: parsed) {
+                isError = true
+                errorMessage = rpcError
+            } else if let result = parsed["result"] as? [String: Any],
+                      let toolIsError = result["isError"] as? Bool,
+                      toolIsError {
+                isError = true
+                errorMessage = "Tool returned an error"
+            }
+        }
+
+        return MCPTrafficEvent(
+            serverID: serverID,
+            sessionID: sessionID,
+            clientName: clientName,
+            method: metadata.method,
+            toolName: metadata.toolName,
+            argumentsSummary: metadata.argumentsSummary,
+            requestJSON: metadata.requestJSON,
+            responseJSON: responseJSON,
+            statusCode: isError && statusCode == 200 ? 500 : statusCode,
+            durationMs: durationMs,
+            isError: isError,
+            errorMessage: errorMessage
+        )
+    }
+
+    private static func summarizeArguments(_ args: [String: Any]) -> String {
+        let pairs = args.keys.sorted().prefix(3).map { key -> String in
+            let value = args[key]
+            let formatted: String
+            if let str = value as? String {
+                let truncated = str.count > 36 ? "\(str.prefix(36))..." : str
+                formatted = "\"\(truncated)\""
+            } else if let num = value as? NSNumber {
+                if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                    formatted = num.boolValue ? "true" : "false"
+                } else {
+                    formatted = num.stringValue
+                }
+            } else if let array = value as? [Any] {
+                formatted = "[\(array.count) items]"
+            } else if let dict = value as? [String: Any] {
+                formatted = "{\(dict.count) keys}"
+            } else {
+                formatted = "null"
+            }
+            return "\(key): \(formatted)"
+        }
+        let suffix = args.count > 3 ? ", +\(args.count - 3)" : ""
+        return "{\(pairs.joined(separator: ", "))\(suffix)}"
+    }
+
+    private static func extractJSONRPCErrorMessage(from response: [String: Any]) -> String? {
+        guard let error = response["error"] as? [String: Any] else { return nil }
+        if let message = error["message"] as? String, !message.isEmpty {
+            return message
+        }
+        if let code = error["code"] as? Int {
+            return "JSON-RPC error \(code)"
+        }
+        return "JSON-RPC error"
+    }
+
+    private static func isMethodNotFoundError(_ response: [String: Any]) -> Bool {
+        guard let error = response["error"] as? [String: Any],
+              let code = error["code"] as? Int else {
+            return false
+        }
+        return code == -32601
+    }
+
+    private static func parseToolInfo(from object: [String: Any]) -> MCPToolInfo? {
+        guard let name = object["name"] as? String, !name.isEmpty else { return nil }
+        let description = (object["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inputSchema = object["inputSchema"] as? [String: Any] ?? [:]
+        let rawSchemaJSON = prettyJSONString(from: inputSchema)
+
+        let requiredSet = Set(inputSchema["required"] as? [String] ?? [])
+        let rawProperties = inputSchema["properties"] as? [String: [String: Any]] ?? [:]
+
+        let properties = rawProperties.keys.sorted { lhs, rhs in
+            let lhsReq = requiredSet.contains(lhs)
+            let rhsReq = requiredSet.contains(rhs)
+            if lhsReq != rhsReq { return lhsReq }
+            return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+        }.map { propName -> MCPToolSchemaProperty in
+            let spec = rawProperties[propName] ?? [:]
+            let rawType: String
+            if let typeString = spec["type"] as? String {
+                rawType = typeString
+            } else if let typeList = spec["type"] as? [String] {
+                rawType = typeList.filter { $0 != "null" }.first ?? typeList.first ?? "any"
+            } else {
+                rawType = "any"
+            }
+            let kind = MCPToolSchemaProperty.ValueKind(rawValue: rawType.lowercased()) ?? .unknown
+            let enumValues = (spec["enum"] as? [Any])?.compactMap { item -> String? in
+                if let str = item as? String { return str }
+                if let num = item as? NSNumber { return num.stringValue }
+                return nil
+            }
+            let defaultVal: String?
+            if let defStr = spec["default"] as? String {
+                defaultVal = defStr
+            } else if let defNum = spec["default"] as? NSNumber {
+                defaultVal = CFGetTypeID(defNum) == CFBooleanGetTypeID()
+                    ? (defNum.boolValue ? "true" : "false")
+                    : defNum.stringValue
+            } else {
+                defaultVal = nil
+            }
+
+            return MCPToolSchemaProperty(
+                name: propName,
+                type: kind,
+                rawType: rawType,
+                description: (spec["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                isRequired: requiredSet.contains(propName),
+                enumValues: enumValues?.isEmpty == false ? enumValues : nil,
+                defaultValue: defaultVal
+            )
+        }
+
+        return MCPToolInfo(
+            name: name,
+            description: description?.isEmpty == false ? description : nil,
+            properties: properties,
+            rawSchemaJSON: rawSchemaJSON
+        )
+    }
+
+    private static func parseResourceInfo(from object: [String: Any]) -> MCPResourceInfo? {
+        guard let uri = object["uri"] as? String, !uri.isEmpty else { return nil }
+        let name = (object["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let description = (object["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mimeType = object["mimeType"] as? String
+        return MCPResourceInfo(
+            uri: uri,
+            name: (name?.isEmpty == false) ? name! : uri,
+            description: description?.isEmpty == false ? description : nil,
+            mimeType: mimeType
+        )
+    }
+
+    private static func parsePromptInfo(from object: [String: Any]) -> MCPPromptInfo? {
+        guard let name = object["name"] as? String, !name.isEmpty else { return nil }
+        let description = (object["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawArgs = object["arguments"] as? [[String: Any]] ?? []
+        let args = rawArgs.compactMap { arg -> MCPPromptInfo.Argument? in
+            guard let argName = arg["name"] as? String, !argName.isEmpty else { return nil }
+            let argDesc = (arg["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isReq = (arg["required"] as? Bool) ?? false
+            return MCPPromptInfo.Argument(
+                name: argName,
+                description: argDesc?.isEmpty == false ? argDesc : nil,
+                isRequired: isReq
+            )
+        }
+        return MCPPromptInfo(
+            name: name,
+            description: description?.isEmpty == false ? description : nil,
+            arguments: args
+        )
+    }
+
+    private static func parseToolCallResult(from responseData: Data, durationMs: Int) -> MCPToolCallResult {
+        let rawJSON = prettyJSONString(from: responseData)
+        guard let parsed = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
+            return MCPToolCallResult(
+                isError: true,
+                textContent: rawJSON,
+                rawJSON: rawJSON,
+                durationMs: durationMs,
+                executedAt: Date()
+            )
+        }
+
+        if let rpcError = extractJSONRPCErrorMessage(from: parsed) {
+            return MCPToolCallResult(
+                isError: true,
+                textContent: rpcError,
+                rawJSON: rawJSON,
+                durationMs: durationMs,
+                executedAt: Date()
+            )
+        }
+
+        if let result = parsed["result"] as? [String: Any] {
+            let isError = (result["isError"] as? Bool) ?? false
+            if let contentItems = result["content"] as? [[String: Any]], !contentItems.isEmpty {
+                let parts = contentItems.compactMap { item -> String? in
+                    let type = item["type"] as? String ?? "text"
+                    if type == "text", let text = item["text"] as? String {
+                        return text
+                    }
+                    if type == "image", let mime = item["mimeType"] as? String {
+                        return "[Image content (\(mime))]"
+                    }
+                    if type == "resource", let resource = item["resource"] as? [String: Any] {
+                        if let text = resource["text"] as? String { return text }
+                        if let uri = resource["uri"] as? String { return "[Resource: \(uri)]" }
+                    }
+                    return prettyJSONString(from: item)
+                }
+                if !parts.isEmpty {
+                    return MCPToolCallResult(
+                        isError: isError,
+                        textContent: parts.joined(separator: "\n\n"),
+                        rawJSON: rawJSON,
+                        durationMs: durationMs,
+                        executedAt: Date()
+                    )
+                }
+            }
+            return MCPToolCallResult(
+                isError: isError,
+                textContent: prettyJSONString(from: result),
+                rawJSON: rawJSON,
+                durationMs: durationMs,
+                executedAt: Date()
+            )
+        }
+
+        return MCPToolCallResult(
+            isError: false,
+            textContent: rawJSON,
+            rawJSON: rawJSON,
+            durationMs: durationMs,
+            executedAt: Date()
+        )
     }
 
     // MARK: - Private Process Helpers
@@ -670,6 +1441,7 @@ final class MCPProcessManager {
             let message = "Process exited unexpectedly (\(reasonText))."
             onLog?(serverID, LogEntry(stream: .system, message: message))
             onStatusChange?(serverID, .failed("Exited (\(reasonText))"))
+            onUnexpectedCrash?(serverID, reasonText)
         }
     }
 

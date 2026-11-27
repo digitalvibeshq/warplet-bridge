@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// SwiftUI leaf view rendered inside the AppKit sidebar pane of the main split view.
@@ -27,7 +28,7 @@ struct ServerSidebarView: View {
 
             bridgeFooter
         }
-        .frame(minWidth: 230)
+        .frame(minWidth: 235)
     }
 
     private var headerBar: some View {
@@ -76,41 +77,59 @@ struct ServerSidebarView: View {
 
     private var serverList: some View {
         @Bindable var bindableServers = serversStore
-        return List(serversStore.servers, selection: $bindableServers.selectedServerID) { server in
-            ServerRowView(
-                server: server,
-                status: serversStore.status(for: server.id),
-                onToggle: { serversStore.toggleServer(id: server.id, bridgePort: bridgeStore.port) }
-            )
-            .tag(server.id)
-            .contextMenu {
-                if serversStore.status(for: server.id).isActive {
-                    Button("Stop") { serversStore.stopServer(id: server.id) }
-                    Button("Restart") { serversStore.restartServer(id: server.id, bridgePort: bridgeStore.port) }
-                } else {
-                    Button("Start") { serversStore.startServer(id: server.id, bridgePort: bridgeStore.port) }
+        return TimelineView(.periodic(from: .now, by: 5)) { context in
+            List(serversStore.servers, selection: $bindableServers.selectedServerID) { server in
+                ServerRowView(
+                    server: server,
+                    status: serversStore.status(for: server.id),
+                    icon: serversStore.icon(for: server.id),
+                    toolCount: serversStore.capabilities(for: server.id)?.tools.count,
+                    isInspecting: serversStore.isInspecting(serverID: server.id),
+                    callsPerMinute: serversStore.callsPerMinute(for: server.id, at: context.date),
+                    crashCount: serversStore.crashCount(for: server.id),
+                    isRestarting: serversStore.restartingAt(for: server.id) != nil,
+                    onToggle: { serversStore.toggleServer(id: server.id, bridgePort: bridgeStore.port) }
+                )
+                .tag(server.id)
+                .contextMenu {
+                    if serversStore.status(for: server.id).isActive {
+                        Button("Stop") { serversStore.stopServer(id: server.id) }
+                        Button("Restart") { serversStore.restartServer(id: server.id, bridgePort: bridgeStore.port) }
+                    } else {
+                        Button("Start") { serversStore.startServer(id: server.id, bridgePort: bridgeStore.port) }
+                    }
+                    Divider()
+                    Button("Edit...") { onEditServer(server) }
+                    Button("Copy Endpoint URL") {
+                        copyToPasteboard(server.endpointURL(port: bridgeStore.port))
+                    }
+                    Divider()
+                    Button("Delete", role: .destructive) { onDeleteServer(server) }
                 }
-                Divider()
-                Button("Edit...") { onEditServer(server) }
-                Button("Copy Endpoint URL") {
-                    copyToPasteboard(server.endpointURL(port: bridgeStore.port))
-                }
-                Divider()
-                Button("Delete", role: .destructive) { onDeleteServer(server) }
             }
+            .listStyle(.sidebar)
         }
-        .listStyle(.sidebar)
     }
 
     private var bridgeFooter: some View {
-        HStack(spacing: 8) {
+        let connectedText = formatFooterConnectedClients(serversStore.allConnectedClientNames)
+
+        return HStack(spacing: 8) {
             Circle()
                 .fill(bridgeStore.bridgeStatus.indicatorColor)
                 .frame(width: 8, height: 8)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(bridgeStore.bridgeStatus.sidebarTitle)
-                    .font(.caption.weight(.medium))
+                HStack(spacing: 5) {
+                    Text(bridgeStore.bridgeStatus.sidebarTitle)
+                        .font(.caption.weight(.medium))
+                    if let connectedText {
+                        Text("· \(connectedText)")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.green)
+                            .lineLimit(1)
+                    }
+                }
                 Text(verbatim: "\(BridgeURL.host):\(bridgeStore.port)")
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
@@ -133,54 +152,149 @@ struct ServerSidebarView: View {
 private struct ServerRowView: View {
     let server: MCPServerConfig
     let status: ServerStatus
+    let icon: NSImage?
+    let toolCount: Int?
+    let isInspecting: Bool
+    let callsPerMinute: Int
+    let crashCount: Int
+    let isRestarting: Bool
     let onToggle: () -> Void
 
+    @State private var isHovering = false
+
     var body: some View {
-        HStack(spacing: 8) {
-            statusIndicator
+        HStack(spacing: 9) {
+            iconBadge
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(server.name)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-                Text(server.endpointPath)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 5) {
+                    Text(server.name)
+                        .font(.body.weight(.medium))
+                        .lineLimit(1)
+
+                    if crashCount > 0 {
+                        Text("\(crashCount)")
+                            .font(.system(size: 9, weight: .semibold, design: .rounded))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.22), in: Capsule())
+                            .foregroundStyle(.orange)
+                            .help("\(crashCount) unexpected \(crashCount == 1 ? "crash" : "crashes")")
+                    }
+                }
+
+                Text(subtitleText)
+                    .font(.caption)
+                    .foregroundStyle(subtitleColor)
                     .lineLimit(1)
             }
 
             Spacer(minLength: 4)
 
-            Button(action: onToggle) {
-                Image(systemName: status.isActive ? "stop.fill" : "play.fill")
-                    .font(.caption)
-                    .frame(width: 20, height: 20)
+            if isHovering {
+                Button(action: onToggle) {
+                    Image(systemName: (status.isActive || isRestarting) ? "stop.fill" : "play.fill")
+                        .font(.caption)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.borderless)
+                .help((status.isActive || isRestarting) ? "Stop \(server.name)" : "Start \(server.name)")
+                .transition(.opacity)
             }
-            .buttonStyle(.borderless)
-            .help(status.isActive ? "Stop \(server.name)" : "Start \(server.name)")
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovering = hovering
+            }
+        }
+    }
+
+    private var iconBadge: some View {
+        ZStack(alignment: .bottomTrailing) {
+            if let icon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 26, height: 26)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            } else {
+                let tint = serverMonogramColor(for: server.slug)
+                let letter = String(server.name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased()
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(tint.opacity(0.18))
+                    .frame(width: 26, height: 26)
+                    .overlay {
+                        Text(letter.isEmpty ? "M" : letter)
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundStyle(tint)
+                    }
+            }
+
+            statusDot
+                .offset(x: 2, y: 2)
+        }
+        .frame(width: 28, height: 28)
     }
 
     @ViewBuilder
-    private var statusIndicator: some View {
+    private var statusDot: some View {
+        let dotColor: Color = {
+            if isRestarting { return .orange }
+            switch status {
+            case .running: return .green
+            case .starting, .stopping: return .orange
+            case .failed: return .red
+            case .stopped: return .secondary
+            }
+        }()
+
+        Circle()
+            .fill(dotColor)
+            .frame(width: 8, height: 8)
+            .overlay(
+                Circle()
+                    .strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5)
+            )
+    }
+
+    private var subtitleText: String {
+        if isRestarting {
+            return "Restarting..."
+        }
         switch status {
         case .running:
-            Circle()
-                .fill(Color.green)
-                .frame(width: 8, height: 8)
-        case .starting, .stopping:
-            ProgressView()
-                .controlSize(.mini)
-                .frame(width: 8, height: 8)
+            var parts: [String] = []
+            if let toolCount {
+                parts.append("\(toolCount) \(toolCount == 1 ? "tool" : "tools")")
+            } else if isInspecting {
+                parts.append("Inspecting...")
+            } else {
+                parts.append("Running")
+            }
+            if callsPerMinute > 0 {
+                parts.append("\(callsPerMinute) \(callsPerMinute == 1 ? "call" : "calls")/min")
+            }
+            return parts.joined(separator: " · ")
+        case .starting:
+            return "Starting..."
+        case .stopping:
+            return "Stopping..."
         case .failed:
-            Circle()
-                .fill(Color.red)
-                .frame(width: 8, height: 8)
+            return crashCount > 0 ? "Crashed (\(crashCount))" : "Failed"
         case .stopped:
-            Circle()
-                .fill(Color.secondary.opacity(0.45))
-                .frame(width: 8, height: 8)
+            if let toolCount, toolCount > 0 {
+                return "\(toolCount) \(toolCount == 1 ? "tool" : "tools") · Stopped"
+            }
+            return "Stopped"
         }
+    }
+
+    private var subtitleColor: Color {
+        if isRestarting { return .orange }
+        if case .failed = status { return .red }
+        return .secondary
     }
 }

@@ -24,10 +24,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let shell = ShellEnvironment()
         let processManager = MCPProcessManager(shell: shell)
         let configImporter = MCPConfigImporter()
+        let iconService = ServerIconService()
+        let crashNotifier = CrashNotificationService()
         let serversStore = ServersStore(
             configFile: configFile,
             processManager: processManager,
-            configImporter: configImporter
+            configImporter: configImporter,
+            iconService: iconService,
+            crashNotifier: crashNotifier
         )
 
         let keychain = BridgeKeychain()

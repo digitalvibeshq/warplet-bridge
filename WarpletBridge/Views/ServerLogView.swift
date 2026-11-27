@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// SwiftUI leaf view rendered inside the AppKit detail pane showing controls and live logs for the selected server.
+/// SwiftUI leaf view rendered inside the AppKit detail pane showing header controls,
+/// Overview (Tools playground), live Traffic inspector, and raw process Logs.
 struct ServerLogView: View {
     @Environment(ServersStore.self) private var serversStore
     @Environment(BridgeStore.self) private var bridgeStore
@@ -9,10 +10,14 @@ struct ServerLogView: View {
     let onImportServers: () -> Void
     let onEditServer: (MCPServerConfig) -> Void
 
+    @State private var selectedTab: ServerDetailTab = .overview
+    @State private var showDetails = false
+    @State private var showConnectPopover = false
     @State private var searchText = ""
     @State private var autoScroll = true
     @State private var copiedEndpoint = false
     @State private var copiedLogs = false
+    @State private var isHoveringStop = false
 
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -30,46 +35,115 @@ struct ServerLogView: View {
 
     private func selectedServerContent(for server: MCPServerConfig) -> some View {
         let status = serversStore.status(for: server.id)
-        let allLogs = serversStore.logs(for: server.id)
-        let filteredLogs = filterLogs(allLogs)
+        let trafficCount = serversStore.traffic(for: server.id).count
 
         return VStack(spacing: 0) {
             serverHeader(server: server, status: status)
             Divider()
-            logToolbar(server: server, totalCount: allLogs.count, visibleCount: filteredLogs.count)
+            tabBar(trafficCount: trafficCount)
             Divider()
-            logStreamView(logs: filteredLogs)
+
+            switch selectedTab {
+            case .overview:
+                ServerOverviewTabView(server: server)
+            case .traffic:
+                ServerTrafficTabView(server: server)
+            case .logs:
+                logsTabContent(for: server)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: server.id) { _, _ in
+            showConnectPopover = false
+            copiedEndpoint = false
+        }
     }
 
+    // MARK: - Header
+
     private func serverHeader(server: MCPServerConfig, status: ServerStatus) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let sessions = serversStore.sessions(for: server.id)
+        let connectedSummary = formatConnectedClients(sessions)
+        let crashCount = serversStore.crashCount(for: server.id)
+        let restartingAt = serversStore.restartingAt(for: server.id)
+        let isStoppingOrActive = status.isActive || restartingAt != nil
+
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 8) {
-                        Text(server.name)
-                            .font(.title3.weight(.semibold))
-                        statusBadge(status)
-                    }
-                    Text(server.commandLineDisplay)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Text(server.name)
+                        .font(.title3.weight(.semibold))
                         .lineLimit(1)
-                        .textSelection(.enabled)
+
+                    statusBadge(status, isRestarting: restartingAt != nil)
+
+                    if crashCount > 0 {
+                        Text("\(crashCount) \(crashCount == 1 ? "crash" : "crashes")")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.orange)
+                    }
+
+                    if let connectedSummary {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 6, height: 6)
+                            Text(connectedSummary)
+                                .font(.caption2.weight(.medium))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.12), in: Capsule())
+                        .foregroundStyle(.green)
+                    }
                 }
 
                 Spacer()
 
                 HStack(spacing: 6) {
                     Button {
-                        serversStore.toggleServer(id: server.id, bridgePort: bridgeStore.port)
+                        showConnectPopover.toggle()
                     } label: {
-                        Label(status.isActive ? "Stop" : "Start", systemImage: status.isActive ? "stop.fill" : "play.fill")
+                        Label("Connect", systemImage: "link")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(status.isActive ? .red : .accentColor)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .help("Connect Claude, Cursor, VS Code, or curl")
+                    .popover(isPresented: $showConnectPopover, arrowEdge: .bottom) {
+                        ClientConnectSheetView(
+                            server: server,
+                            url: server.endpointURL(port: bridgeStore.port),
+                            bearerToken: bridgeStore.bearerToken
+                        )
+                    }
+
+                    if isStoppingOrActive {
+                        Button {
+                            serversStore.toggleServer(id: server.id, bridgePort: bridgeStore.port)
+                        } label: {
+                            Label("Stop", systemImage: "stop.fill")
+                                .foregroundStyle(isHoveringStop ? .red : .primary)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(isHoveringStop ? .red : nil)
+                        .controlSize(.small)
+                        .onHover { hovering in
+                            withAnimation(.easeInOut(duration: 0.12)) {
+                                isHoveringStop = hovering
+                            }
+                        }
+                    } else {
+                        Button {
+                            serversStore.toggleServer(id: server.id, bridgePort: bridgeStore.port)
+                        } label: {
+                            Label("Start", systemImage: "play.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
 
                     Button {
                         serversStore.restartServer(id: server.id, bridgePort: bridgeStore.port)
@@ -92,15 +166,9 @@ struct ServerLogView: View {
                 }
             }
 
+            // Primary URL pill + uptime / status info + collapsible Details toggle
             HStack(spacing: 8) {
                 let url = server.endpointURL(port: bridgeStore.port)
-                Text(url)
-                    .font(.caption.monospaced())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
-                    .textSelection(.enabled)
-
                 Button {
                     copyToPasteboard(url)
                     copiedEndpoint = true
@@ -109,23 +177,44 @@ struct ServerLogView: View {
                         copiedEndpoint = false
                     }
                 } label: {
-                    Label(copiedEndpoint ? "Copied" : "Copy URL", systemImage: copiedEndpoint ? "checkmark" : "doc.on.doc")
-                        .font(.caption)
+                    HStack(spacing: 6) {
+                        Text(url)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                        Image(systemName: copiedEndpoint ? "checkmark" : "doc.on.doc")
+                            .font(.caption2)
+                            .foregroundStyle(copiedEndpoint ? .green : .secondary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .help("Click to copy endpoint URL")
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        showDetails.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: showDetails ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text("Details")
+                            .font(.caption)
+                    }
+                    .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
 
-                if case .failed(let reason) = status {
-                    Spacer()
-                    Text(reason)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .lineLimit(1)
-                } else if case .running(let pid) = status {
-                    Spacer()
-                    Text(verbatim: "PID \(pid)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                }
+                Spacer()
+
+                headerTrailingStatus(status: status, restartingAt: restartingAt)
+            }
+
+            if showDetails {
+                detailsPanel(server: server, status: status)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
             if let saveError = serversStore.saveError {
@@ -137,6 +226,117 @@ struct ServerLogView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(.bar)
+    }
+
+    @ViewBuilder
+    private func headerTrailingStatus(status: ServerStatus, restartingAt: Date?) -> some View {
+        if let restartingAt {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let remaining = max(1, Int(ceil(restartingAt.timeIntervalSince(context.date))))
+                Text("Restarting in \(remaining)s")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        } else if case .failed(let reason) = status {
+            Text(reason)
+                .font(.caption)
+                .foregroundStyle(.red)
+                .lineLimit(1)
+        } else if let startedAt = status.startedAt {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text("Up \(formatUptime(since: startedAt, now: context.date))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func detailsPanel(server: MCPServerConfig, status: ServerStatus) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            detailRow(label: "Command", value: server.commandLineDisplay, monospaced: true)
+            if let cwd = server.workingDirectory, !cwd.isEmpty {
+                detailRow(label: "Directory", value: cwd, monospaced: true)
+            }
+            if !server.environment.isEmpty {
+                detailRow(
+                    label: "Environment",
+                    value: server.environment.keys.sorted().joined(separator: ", "),
+                    monospaced: true
+                )
+            }
+            if let pid = status.pid {
+                detailRow(label: "Process", value: "PID \(pid)", monospaced: true)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func detailRow(label: String, value: String, monospaced: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 78, alignment: .leading)
+            Text(value)
+                .font(monospaced ? .caption.monospaced() : .caption)
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+        }
+    }
+
+    // MARK: - Tab Bar
+
+    private func tabBar(trafficCount: Int) -> some View {
+        HStack(spacing: 4) {
+            ForEach(ServerDetailTab.allCases) { tab in
+                let isSelected = selectedTab == tab
+                Button {
+                    selectedTab = tab
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(tab.displayLabel)
+                            .font(.caption.weight(isSelected ? .semibold : .regular))
+                        if tab == .traffic && trafficCount > 0 {
+                            Text("\(trafficCount)")
+                                .font(.caption2.monospacedDigit())
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    (isSelected ? Color.accentColor : Color.secondary).opacity(0.18),
+                                    in: Capsule()
+                                )
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 6)
+                    )
+                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.bar)
+    }
+
+    // MARK: - Logs Tab
+
+    private func logsTabContent(for server: MCPServerConfig) -> some View {
+        let allLogs = serversStore.logs(for: server.id)
+        let filteredLogs = filterLogs(allLogs)
+
+        return VStack(spacing: 0) {
+            logToolbar(server: server, totalCount: allLogs.count, visibleCount: filteredLogs.count)
+            Divider()
+            logStreamView(logs: filteredLogs)
+        }
     }
 
     private func logToolbar(server: MCPServerConfig, totalCount: Int, visibleCount: Int) -> some View {
@@ -202,6 +402,7 @@ struct ServerLogView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
+        .background(.bar)
     }
 
     @ViewBuilder
@@ -224,8 +425,13 @@ struct ServerLogView: View {
         }
     }
 
+    // MARK: - First-Launch Empty State
+
     private var emptyState: some View {
-        VStack(spacing: 14) {
+        let discovered = serversStore.firstLaunchDiscovered
+        let sourceSummary = formattedSourceList(from: discovered)
+
+        return VStack(spacing: 14) {
             Image(systemName: "network")
                 .font(.system(size: 38))
                 .foregroundStyle(.secondary)
@@ -235,17 +441,81 @@ struct ServerLogView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 380)
+                .frame(maxWidth: 400)
 
-            HStack(spacing: 10) {
-                Button("Add MCP Server", action: onAddServer)
-                    .buttonStyle(.borderedProminent)
-                Button("Import from Claude, Codex, Cursor...", action: onImportServers)
-                    .buttonStyle(.bordered)
+            if serversStore.isScanningFirstLaunch {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Scanning Claude Desktop, Codex, Cursor, and Gemini...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 4)
+            } else if !discovered.isEmpty {
+                VStack(spacing: 10) {
+                    Text("Found \(discovered.count) \(discovered.count == 1 ? "server" : "servers") in \(sourceSummary)")
+                        .font(.callout.weight(.medium))
+                        .multilineTextAlignment(.center)
+
+                    HStack(spacing: 10) {
+                        Button("Import All (\(discovered.count))") {
+                            let parsed = discovered.map { $0.server }
+                            serversStore.importServers(
+                                parsed,
+                                startImmediately: true,
+                                bridgePort: bridgeStore.port
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button("Choose...", action: onImportServers)
+                            .buttonStyle(.bordered)
+
+                        Button("Add Manually", action: onAddServer)
+                            .buttonStyle(.borderless)
+                    }
+                }
+                .padding(16)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                .padding(.top, 4)
+            } else {
+                HStack(spacing: 10) {
+                    Button("Add MCP Server", action: onAddServer)
+                        .buttonStyle(.borderedProminent)
+                    Button("Import from Claude, Codex, Cursor...", action: onImportServers)
+                        .buttonStyle(.bordered)
+                }
+                .padding(.top, 4)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(32)
+        .task {
+            serversStore.scanForFirstLaunchIfNeeded()
+        }
+    }
+
+    private func formattedSourceList(from discovered: [DiscoveredMCPServer]) -> String {
+        var uniqueNames: [String] = []
+        var seen: Set<String> = []
+        for item in discovered {
+            let name = item.source.displayName
+            if seen.insert(name).inserted {
+                uniqueNames.append(name)
+            }
+        }
+        switch uniqueNames.count {
+        case 0:
+            return "installed MCP clients"
+        case 1:
+            return uniqueNames[0]
+        case 2:
+            return "\(uniqueNames[0]) and \(uniqueNames[1])"
+        default:
+            let allButLast = uniqueNames.dropLast().joined(separator: ", ")
+            return "\(allButLast), and \(uniqueNames.last ?? "")"
+        }
     }
 
     private func filterLogs(_ logs: [LogEntry]) -> [LogEntry] {
@@ -254,12 +524,14 @@ struct ServerLogView: View {
         return logs.filter { $0.message.localizedCaseInsensitiveContains(query) }
     }
 
-    private func statusBadge(_ status: ServerStatus) -> some View {
-        Text(status.displayLabel)
+    private func statusBadge(_ status: ServerStatus, isRestarting: Bool) -> some View {
+        let label = isRestarting ? "Restarting..." : status.displayLabel
+        let color: Color = isRestarting ? .orange : status.badgeColor
+        return Text(label)
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
-            .background(status.badgeColor.opacity(0.16), in: Capsule())
-            .foregroundStyle(status.badgeColor)
+            .background(color.opacity(0.16), in: Capsule())
+            .foregroundStyle(color)
     }
 }

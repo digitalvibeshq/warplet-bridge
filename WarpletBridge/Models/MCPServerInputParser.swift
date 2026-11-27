@@ -669,9 +669,17 @@ enum MCPServerInputParser {
     private static func cleanPackageName(_ raw: String) -> String {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Handle scoped npm packages: `@modelcontextprotocol/server-everything@latest`
+        // Handle scoped npm packages:
+        // `@playwright/mcp@latest` -> `playwright`
+        // `@modelcontextprotocol/server-everything@latest` -> `everything`
         if value.hasPrefix("@"), let slash = value.firstIndex(of: "/") {
-            value = String(value[value.index(after: slash)...])
+            let scope = String(value[value.index(after: value.startIndex)..<slash])
+            var pkg = String(value[value.index(after: slash)...])
+            if let atIndex = pkg.firstIndex(of: "@") {
+                pkg = String(pkg[..<atIndex])
+            }
+            let genericPackageNames: Set<String> = ["mcp", "mcp-server", "mcp_server", "server"]
+            value = genericPackageNames.contains(pkg.lowercased()) ? scope : pkg
         } else if value.contains("/") {
             value = URL(fileURLWithPath: value).lastPathComponent
         }
@@ -698,18 +706,62 @@ enum MCPServerInputParser {
             }
         }
 
+        // Strip common MCP package suffixes so `notebooklm-mcp` -> `notebooklm`
+        let lowerAfterPrefix = value.lowercased()
+        for suffix in ["-mcp-server", "_mcp_server", "-mcp", "_mcp", "-server", "_server"] {
+            if lowerAfterPrefix.hasSuffix(suffix), value.count > suffix.count {
+                value = String(value.dropLast(suffix.count))
+                break
+            }
+        }
+
         return value
     }
+
+    private static let knownDisplayNames: [String: String] = [
+        "notebooklm": "NotebookLM",
+        "safaridriver": "Safari Driver",
+        "github": "GitHub",
+        "gitlab": "GitLab",
+        "sqlite": "SQLite",
+        "postgres": "PostgreSQL",
+        "postgresql": "PostgreSQL",
+        "openai": "OpenAI",
+        "chatgpt": "ChatGPT",
+        "devonthink": "DEVONthink",
+        "xcode": "Xcode",
+        "macos": "macOS",
+        "ios": "iOS",
+        "api": "API",
+        "sql": "SQL",
+        "cli": "CLI",
+        "ai": "AI",
+        "llm": "LLM",
+        "http": "HTTP",
+        "url": "URL",
+        "mcp": "MCP",
+    ]
 
     private static func humanizeName(from raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
 
-        let parts = trimmed.split { $0 == "-" || $0 == "_" || $0 == " " || $0 == "." }
+        var parts = trimmed
+            .split { $0 == "-" || $0 == "_" || $0 == " " || $0 == "." }
+            .map(String.init)
         guard !parts.isEmpty else { return trimmed }
 
-        return parts.map { part -> String in
-            let token = String(part)
+        // Strip trailing redundant `mcp` / `server` words when there is a meaningful stem.
+        while parts.count > 1,
+              let last = parts.last?.lowercased(),
+              last == "mcp" || last == "server" {
+            parts.removeLast()
+        }
+
+        return parts.map { token -> String in
+            if let known = knownDisplayNames[token.lowercased()] {
+                return known
+            }
             // Preserve existing mixed-case or acronyms like "GitHub" or "SQLite"
             let hasUppercase = token.contains { $0.isUppercase }
             if hasUppercase {
