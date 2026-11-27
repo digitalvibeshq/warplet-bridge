@@ -15,12 +15,25 @@ build_number="$(git rev-list --count HEAD)"
 team_id="5H2ALXUCTU"
 # CI provides secrets via env; locally they come from fnox (1Password cache).
 sparkle_key="${SPARKLE_PRIVATE_KEY:-$(fnox get SPARKLE_PRIVATE_KEY)}"
-apple_id="${APPLE_NOTARIZE_APPLE_ID:-$(fnox get APPLE_NOTARIZE_APPLE_ID)}"
-apple_password="${APPLE_NOTARIZE_PASSWORD:-$(fnox get APPLE_NOTARIZE_PASSWORD)}"
-if [[ -z "$sparkle_key" || -z "$apple_id" || -z "$apple_password" ]]; then
-  echo "error: missing SPARKLE_PRIVATE_KEY, APPLE_NOTARIZE_APPLE_ID, or APPLE_NOTARIZE_PASSWORD" >&2
+asc_key_id="${ASC_KEY_ID:-$(fnox get ASC_KEY_ID)}"
+asc_issuer_id="${ASC_ISSUER_ID:-$(fnox get ASC_ISSUER_ID)}"
+asc_key_p8="${ASC_KEY_P8:-$(fnox get ASC_KEY_P8)}"
+if [[ -z "$sparkle_key" || -z "$asc_key_id" || -z "$asc_issuer_id" || -z "$asc_key_p8" ]]; then
+  echo "error: missing SPARKLE_PRIVATE_KEY, ASC_KEY_ID, ASC_ISSUER_ID, or ASC_KEY_P8" >&2
   exit 1
 fi
+
+# xcodebuild and notarytool only read the API key from a file; keep it outside the repo.
+key_dir="$(mktemp -d)"
+trap 'rm -rf "$key_dir"' EXIT
+asc_key_path="$key_dir/AuthKey_$asc_key_id.p8"
+(umask 077 && printf '%s\n' "$asc_key_p8" >"$asc_key_path")
+signing_auth=(
+  -allowProvisioningUpdates
+  -authenticationKeyPath "$asc_key_path"
+  -authenticationKeyID "$asc_key_id"
+  -authenticationKeyIssuerID "$asc_issuer_id"
+)
 
 if ! git diff --quiet HEAD; then
   echo "error: working tree has uncommitted changes" >&2
@@ -44,8 +57,16 @@ xcodebuild archive \
   -archivePath "$out/$app.xcarchive" \
   MARKETING_VERSION="$version" \
   CURRENT_PROJECT_VERSION="$build_number" \
-  -allowProvisioningUpdates \
+  "${signing_auth[@]}" \
   -quiet
+
+# API keys cannot create Developer ID profiles, so the export signs manually with the
+# profile created in the developer portal. Xcode only finds profiles installed by UUID.
+profile="Signing/WarpletBridge_Developer_ID.provisionprofile"
+profile_uuid="$(security cms -D -i "$profile" | plutil -extract UUID raw -)"
+profiles_dir="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+mkdir -p "$profiles_dir"
+cp "$profile" "$profiles_dir/$profile_uuid.provisionprofile"
 
 cat >"$out/ExportOptions.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -54,7 +75,12 @@ cat >"$out/ExportOptions.plist" <<EOF
 <dict>
   <key>method</key><string>developer-id</string>
   <key>teamID</key><string>$team_id</string>
-  <key>signingStyle</key><string>automatic</string>
+  <key>signingStyle</key><string>manual</string>
+  <key>signingCertificate</key><string>Developer ID Application</string>
+  <key>provisioningProfiles</key>
+  <dict>
+    <key>dev.digitalvibes.warplet.bridge</key><string>$profile_uuid</string>
+  </dict>
 </dict>
 </plist>
 EOF
@@ -64,7 +90,6 @@ xcodebuild -exportArchive \
   -archivePath "$out/$app.xcarchive" \
   -exportPath "$out/export" \
   -exportOptionsPlist "$out/ExportOptions.plist" \
-  -allowProvisioningUpdates \
   -quiet
 
 # The shared Keychain group needs a Developer ID profile embedded, otherwise
@@ -87,9 +112,9 @@ fi
 echo "==> Notarizing"
 ditto -c -k --keepParent "$out/export/$app.app" "$out/notarize.zip"
 xcrun notarytool submit "$out/notarize.zip" \
-  --apple-id "$apple_id" \
-  --team-id "$team_id" \
-  --password "$apple_password" \
+  --key "$asc_key_path" \
+  --key-id "$asc_key_id" \
+  --issuer "$asc_issuer_id" \
   --wait
 xcrun stapler staple "$out/export/$app.app"
 

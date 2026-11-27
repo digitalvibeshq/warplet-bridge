@@ -3,5 +3,6 @@ type = "1password"
 
 [secrets]
 SPARKLE_PRIVATE_KEY = { provider = "1password", value = "op://Dev/warplet-bridge/SPARKLE_PRIVATE_KEY" }
-APPLE_NOTARIZE_APPLE_ID = { provider = "1password", value = "op://Dev/warplet-bridge/APPLE_NOTARIZE_APPLE_ID" }
-APPLE_NOTARIZE_PASSWORD = { provider = "1password", value = "op://Dev/warplet-bridge/APPLE_NOTARIZE_PASSWORD" }
+ASC_KEY_P8 = { provider = "1password", value = "op://Dev/warplet-bridge/ASC_KEY_P8" }
+ASC_KEY_ID = { provider = "1password", value = "op://Dev/warplet-bridge/ASC_KEY_ID" }
+ASC_ISSUER_ID = { provider = "1password", value = "op://Dev/warplet-bridge/ASC_ISSUER_ID" }
